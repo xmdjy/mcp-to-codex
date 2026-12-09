@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn } from "cross-spawn";
 import fs from "node:fs";
 import type { Logger } from "../utils/logger.js";
 import { CodexMcpError } from "./errors.js";
@@ -87,26 +87,35 @@ export async function runCodexCommand(
 
     const child = spawn(options.codexBin, options.args, {
       cwd: options.cwd,
-      shell: false,
       stdio: ["pipe", "pipe", "pipe"],
       env: process.env,
+      windowsHide: true,
     });
 
     let killGraceTimer: NodeJS.Timeout | undefined;
-    const stopChild = (reason: "TIMEOUT" | "CANCELLED"): void => {
-      if (terminatedReason) return;
-      terminatedReason = reason;
+    const killProcessTree = (signal: "SIGTERM" | "SIGKILL"): void => {
+      if (process.platform === "win32" && child.pid) {
+        const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        killer.on("error", () => {
+          // fallback below
+        });
+      }
       try {
-        child.kill("SIGTERM");
+        child.kill(signal);
       } catch {
         // ignore if already exited
       }
+    };
+
+    const stopChild = (reason: "TIMEOUT" | "CANCELLED"): void => {
+      if (terminatedReason) return;
+      terminatedReason = reason;
+      killProcessTree("SIGTERM");
       killGraceTimer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
+        killProcessTree("SIGKILL");
       }, 3000);
       killGraceTimer.unref();
     };
@@ -261,7 +270,7 @@ export async function runCodexCommand(
       });
     };
 
-    child.on("exit", (code) => {
+    child.on("exit", (code: number | null) => {
       if (settled || !terminatedReason) return;
       exitDrainTimer = setTimeout(() => {
         child.stdout.destroy();
@@ -271,7 +280,7 @@ export async function runCodexCommand(
       exitDrainTimer.unref();
     });
 
-    child.on("close", (code) => {
+    child.on("close", (code: number | null) => {
       finalize(code);
     });
   });

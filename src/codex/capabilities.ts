@@ -1,8 +1,5 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn } from "cross-spawn";
 import { CodexMcpError } from "./errors.js";
-
-const execFileAsync = promisify(execFile);
 
 export interface CodexCapabilities {
   version: string | null;
@@ -90,13 +87,53 @@ export function parseExecHelpCapabilities(
   };
 }
 
-const defaultHelpRunner: HelpCommandRunner = async (bin, args) => {
-  const { stdout, stderr } = await execFileAsync(bin, args, {
-    timeout: 10000,
-    maxBuffer: 1024 * 1024,
+const defaultHelpRunner: HelpCommandRunner = (bin, args) =>
+  new Promise((resolve, reject) => {
+    const child = spawn(bin, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const maxBytes = 1024 * 1024;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+      reject(new Error(`Timed out probing ${bin} ${args.join(" ")}`));
+    }, 10000);
+    timer.unref();
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stdout.length < maxBytes) stdout += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderr.length < maxBytes) stderr += chunk.toString("utf8");
+    });
+    child.on("error", (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve({ stdout, stderr });
+      } else {
+        reject(new Error(stderr.trim() || `${bin} exited with code ${code}`));
+      }
+    });
   });
-  return { stdout, stderr };
-};
 
 export async function probeCodexCapabilities(
   codexBin: string,
