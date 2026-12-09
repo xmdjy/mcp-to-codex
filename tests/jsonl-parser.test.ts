@@ -70,4 +70,31 @@ describe("CodexJsonlParser", () => {
     expect(res.sawJsonEvent).toBe(false);
     expect(res.reply).toBe("Plain text answer line 1\nLine 2");
   });
+
+  it("extracts response.completed assistant text and does not overwrite initial sessionId", () => {
+    const parser = new CodexJsonlParser();
+    const lines = [
+      JSON.stringify({ type: "thread.started", thread_id: "main-thread-1" }),
+      JSON.stringify({
+        type: "response.completed",
+        response: {
+          output: [
+            {
+              type: "message",
+              content: [{ type: "output_text", text: "From response.completed" }],
+            },
+          ],
+        },
+        payload: { session_id: "nested-sub-session-999" },
+      }),
+      JSON.stringify({ type: "turn.failed", error: { message: "Quota exceeded" } }),
+    ].join("\n") + "\n";
+
+    parser.push(lines);
+    parser.flush();
+    const res = parser.getResult();
+    expect(res.sessionId).toBe("main-thread-1");
+    expect(res.reply).toBe("From response.completed");
+    expect(res.errors).toEqual(["Quota exceeded"]);
+  });
 });

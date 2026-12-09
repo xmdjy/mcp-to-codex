@@ -3,6 +3,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { loadConfig } from "./config.js";
 import { createLogger } from "./utils/logger.js";
 import { createMcpCodexServer } from "./server.js";
+import { waitForActiveRuns } from "./codex/runner.js";
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -10,10 +11,14 @@ async function main(): Promise<void> {
   const server = createMcpCodexServer({ config, logger });
   const transport = new StdioServerTransport();
 
+  let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     logger.info(`Received ${signal}, shutting down mcp-to-codex`);
     try {
       await server.close();
+      await waitForActiveRuns(4000);
     } finally {
       process.exit(0);
     }

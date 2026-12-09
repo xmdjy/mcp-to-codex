@@ -152,4 +152,64 @@ describe("MCP Server integration", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("returns INVALID_CWD when codex_discuss receives explicit empty cwd string", async () => {
+    const { client } = await setupClientAndServer(async () => {
+      throw new Error("should not be called");
+    });
+
+    const result = await client.callTool({
+      name: "codex_discuss",
+      arguments: { prompt: "hi", cwd: "" },
+    });
+
+    expect(result.isError).toBe(true);
+    const text = (result.content as Array<{ text: string }>)[0]?.text ?? "";
+    expect(text).toContain("[INVALID_CWD]");
+  });
+
+  it("runs codex_exec with workspace-write and forwards progress notifications", async () => {
+    const tmpDir = fs.mkdtempSync(`${os.tmpdir()}/mcp-codex-exec-`);
+    try {
+      const progressReceived: string[] = [];
+      const { client } = await setupClientAndServer(async (opts) => {
+        expect(opts.args).toContain("workspace-write");
+        opts.onProgress?.({ progress: 1, message: "Editing files" });
+        return {
+          sessionId: "exec-1",
+          reply: "Updated src/app.ts",
+          reasoning: [],
+          exitCode: 0,
+          durationMs: 50,
+        };
+      });
+
+      const result = await client.callTool(
+        {
+          name: "codex_exec",
+          arguments: {
+            prompt: "Update app.ts",
+            cwd: tmpDir,
+            sandbox: "workspace-write",
+          },
+        },
+        undefined,
+        {
+          onprogress: (p) => {
+            if (p.message) progressReceived.push(p.message);
+          },
+        },
+      );
+
+      expect(result.isError).not.toBe(true);
+      expect(progressReceived).toContain("Editing files");
+      expect(result.structuredContent).toMatchObject({
+        sessionId: "exec-1",
+        reply: "Updated src/app.ts",
+        meta: { sandbox: "workspace-write" },
+      });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

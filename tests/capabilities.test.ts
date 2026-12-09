@@ -100,6 +100,24 @@ describe("parseExecHelpCapabilities", () => {
     expect(caps.jsonFlag).toBeNull();
     expect(caps.hasResume).toBe(false);
   });
+
+  it("scopes subcommand detection to Commands section so option prose does not false-positive", () => {
+    const proseHelp = `
+Usage: codex exec [OPTIONS]
+
+Commands:
+  resume  Resume a previous session
+
+Options:
+  --cyber-access-program <PROGRAM>
+          Not supported with
+          review or fork commands
+`;
+    const caps = parseExecHelpCapabilities(proseHelp, "0.99.0");
+    expect(caps.hasResume).toBe(true);
+    expect(caps.hasReview).toBe(false);
+    expect(caps.hasFork).toBe(false);
+  });
 });
 
 describe("probeCodexCapabilities", () => {

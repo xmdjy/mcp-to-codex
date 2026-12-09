@@ -26,6 +26,18 @@ export interface RunCodexResult {
 }
 
 const MAX_STDERR_CHARS = 4000;
+const activeRuns = new Set<Promise<unknown>>();
+
+export async function waitForActiveRuns(maxWaitMs = 4000): Promise<void> {
+  if (activeRuns.size === 0) return;
+  await Promise.race([
+    Promise.allSettled([...activeRuns]),
+    new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, maxWaitMs);
+      t.unref();
+    }),
+  ]);
+}
 
 function readAndCleanupFile(filePath?: string): string | null {
   if (!filePath) return null;
@@ -66,7 +78,7 @@ export async function runCodexCommand(
     }
   };
 
-  return new Promise<RunCodexResult>((resolve, reject) => {
+  const runPromise = new Promise<RunCodexResult>((resolve, reject) => {
     if (options.signal?.aborted) {
       readAndCleanupFile(options.outputLastMessageFile);
       reject(new CodexMcpError("CANCELLED", "Request was cancelled before execution started."));
@@ -115,10 +127,12 @@ export async function runCodexCommand(
     const onAbort = (): void => stopChild("CANCELLED");
     options.signal?.addEventListener("abort", onAbort, { once: true });
 
+    let exitDrainTimer: NodeJS.Timeout | undefined;
     const cleanup = (): void => {
       clearTimeout(timeoutTimer);
       clearInterval(heartbeatTimer);
       if (killGraceTimer) clearTimeout(killGraceTimer);
+      if (exitDrainTimer) clearTimeout(exitDrainTimer);
       options.signal?.removeEventListener("abort", onAbort);
     };
 
@@ -172,7 +186,7 @@ export async function runCodexCommand(
       );
     });
 
-    child.on("close", (code) => {
+    const finalize = (code: number | null): void => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -208,7 +222,14 @@ export async function runCodexCommand(
       const reply = parsed.reply || fallbackReply || "";
 
       if (exitCode !== 0) {
-        const stderrSummary = stderrBuf.trim() || parsed.errors.join("; ") || "No error output captured.";
+        const errorParts = [
+          parsed.errors.join("; ").trim(),
+          stderrBuf.trim(),
+        ].filter(Boolean);
+        const stderrSummary =
+          errorParts.join(" | ") ||
+          parsed.rawNonJsonLines.slice(-5).join("\n") ||
+          "No error output captured.";
         options.logger.warn("Codex CLI exited non-zero", { exitCode, durationMs });
         reject(
           new CodexMcpError(
@@ -238,6 +259,30 @@ export async function runCodexCommand(
         exitCode,
         durationMs,
       });
+    };
+
+    child.on("exit", (code) => {
+      if (settled || !terminatedReason) return;
+      exitDrainTimer = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        finalize(code);
+      }, 500);
+      exitDrainTimer.unref();
+    });
+
+    child.on("close", (code) => {
+      finalize(code);
     });
   });
+
+  const tracked = runPromise.then(
+    () => undefined,
+    () => undefined,
+  );
+  activeRuns.add(tracked);
+  void tracked.finally(() => {
+    activeRuns.delete(tracked);
+  });
+  return runPromise;
 }

@@ -94,12 +94,24 @@ function formatDiscussPrompt(prompt: string, perspective?: string): string {
   return `${guidance}\n\n${prompt}`;
 }
 
+function validateSessionId(id: string, fieldName: string): string {
+  const trimmed = id.trim();
+  if (!trimmed || trimmed.startsWith("-")) {
+    throw new CodexMcpError(
+      "INVALID_ARGS",
+      `Invalid ${fieldName}: must be a non-empty session identifier that does not start with "-".`,
+      { fieldName },
+    );
+  }
+  return trimmed;
+}
+
 export function buildDiscussCommand(
   input: DiscussCommandInput,
   caps: CodexCapabilities,
   outputFile?: string,
 ): BuiltCodexCommand {
-  if (input.sessionId && input.forkFromSessionId) {
+  if (input.sessionId !== undefined && input.forkFromSessionId !== undefined) {
     throw new CodexMcpError(
       "INVALID_ARGS",
       "Cannot specify both sessionId and forkFromSessionId in codex_discuss.",
@@ -110,17 +122,18 @@ export function buildDiscussCommand(
   const stdinPrompt = formatDiscussPrompt(input.prompt, input.perspective);
   const args: string[] = ["exec"];
 
-  if (input.forkFromSessionId) {
+  if (input.forkFromSessionId !== undefined) {
+    const forkId = validateSessionId(input.forkFromSessionId, "forkFromSessionId");
     assertSupported(caps.hasFork, "`codex exec fork`", caps);
-    args.push("fork");
-    if (caps.hasConfigOverride) args.push("-c", 'sandbox_mode="read-only"');
+    assertSupported(caps.hasConfigOverride, "`-c sandbox_mode=...` for fork", caps);
+    args.push("fork", "-c", 'sandbox_mode="read-only"');
     const usesOutputLastMessage = appendCommonFlags(args, caps, {
       model: input.model,
       reasoningEffort: input.reasoningEffort,
       skipGitRepoCheck: input.skipGitRepoCheck,
       outputFile,
     });
-    args.push(input.forkFromSessionId, "-");
+    args.push(forkId, "-");
     return {
       args,
       stdinPrompt,
@@ -130,17 +143,18 @@ export function buildDiscussCommand(
     };
   }
 
-  if (input.sessionId) {
+  if (input.sessionId !== undefined) {
+    const resumeId = validateSessionId(input.sessionId, "sessionId");
     assertSupported(caps.hasResume, "`codex exec resume`", caps);
-    args.push("resume");
-    if (caps.hasConfigOverride) args.push("-c", 'sandbox_mode="read-only"');
+    assertSupported(caps.hasConfigOverride, "`-c sandbox_mode=...` for resume", caps);
+    args.push("resume", "-c", 'sandbox_mode="read-only"');
     const usesOutputLastMessage = appendCommonFlags(args, caps, {
       model: input.model,
       reasoningEffort: input.reasoningEffort,
       skipGitRepoCheck: input.skipGitRepoCheck,
       outputFile,
     });
-    args.push(input.sessionId, "-");
+    args.push(resumeId, "-");
     return {
       args,
       stdinPrompt,
@@ -172,9 +186,15 @@ export function buildExecCommand(
   caps: CodexCapabilities,
   outputFile?: string,
 ): BuiltCodexCommand {
+  if (input.worktree && input.sessionId !== undefined) {
+    throw new CodexMcpError(
+      "INVALID_ARGS",
+      "`worktree` cannot be combined with `sessionId` (Codex CLI does not allow `--worktree` on `exec resume`).",
+    );
+  }
   if (input.worktree) assertSupported(caps.hasWorktree, "`--worktree`", caps);
   if (input.addDirs?.length) {
-    if (input.sessionId) {
+    if (input.sessionId !== undefined) {
       throw new CodexMcpError(
         "INVALID_ARGS",
         "`addDirs` is only supported when starting a new session (cannot be combined with `sessionId`).",
@@ -185,11 +205,11 @@ export function buildExecCommand(
   if (input.images?.length) assertSupported(caps.hasImageFlag, "`--image`", caps);
 
   const args: string[] = ["exec"];
-  if (input.sessionId) {
+  if (input.sessionId !== undefined) {
+    const resumeId = validateSessionId(input.sessionId, "sessionId");
     assertSupported(caps.hasResume, "`codex exec resume`", caps);
-    args.push("resume");
-    if (caps.hasConfigOverride) args.push("-c", `sandbox_mode="${input.sandbox}"`);
-    if (input.worktree) args.push("--worktree");
+    assertSupported(caps.hasConfigOverride, "`-c sandbox_mode=...` for resume", caps);
+    args.push("resume", "-c", `sandbox_mode="${input.sandbox}"`);
     if (input.images?.length) {
       for (const img of input.images) args.push("-i", img);
     }
@@ -199,7 +219,7 @@ export function buildExecCommand(
       skipGitRepoCheck: input.skipGitRepoCheck,
       outputFile,
     });
-    args.push(input.sessionId, "-");
+    args.push(resumeId, "-");
     return {
       args,
       stdinPrompt: input.prompt,
@@ -238,6 +258,7 @@ export function buildReviewCommand(
   caps: CodexCapabilities,
   outputFile?: string,
 ): BuiltCodexCommand {
+  const trimmedPrompt = input.prompt?.trim() || undefined;
   const targetCount = [
     input.uncommitted === true,
     Boolean(input.baseBranch),
@@ -251,14 +272,28 @@ export function buildReviewCommand(
     );
   }
 
-  const useUncommitted =
-    targetCount === 0 ? true : input.uncommitted === true;
+  if (input.uncommitted === false && targetCount === 0 && !trimmedPrompt) {
+    throw new CodexMcpError(
+      "INVALID_ARGS",
+      "Review target cannot be empty when uncommitted is explicitly false. Provide baseBranch, commit, or prompt.",
+    );
+  }
 
+  const useUncommitted =
+    targetCount === 0 && !trimmedPrompt ? true : input.uncommitted === true;
+
+  const hasExplicitTargetFlag = useUncommitted || Boolean(input.baseBranch) || Boolean(input.commit);
   const sandbox: SandboxMode = "read-only";
 
-  if (caps.hasReview) {
-    const args: string[] = ["exec", "review"];
-    if (caps.hasConfigOverride) args.push("-c", 'sandbox_mode="read-only"');
+  // Native `codex exec review` requires `-c sandbox_mode="read-only"` and does not allow
+  // combining target flags (--uncommitted/--base/--commit) with a positional [PROMPT].
+  const canUseNativeReview =
+    caps.hasReview &&
+    caps.hasConfigOverride &&
+    !(hasExplicitTargetFlag && Boolean(trimmedPrompt));
+
+  if (canUseNativeReview) {
+    const args: string[] = ["exec", "review", "-c", 'sandbox_mode="read-only"'];
     if (useUncommitted) args.push("--uncommitted");
     if (input.baseBranch) args.push("--base", input.baseBranch);
     if (input.commit) args.push("--commit", input.commit);
@@ -270,11 +305,11 @@ export function buildReviewCommand(
       outputFile,
     });
 
-    if (input.prompt?.trim()) {
+    if (trimmedPrompt) {
       args.push("-");
       return {
         args,
-        stdinPrompt: input.prompt.trim(),
+        stdinPrompt: trimmedPrompt,
         sandbox,
         degradedReviewMode: false,
         usesOutputLastMessage,
@@ -298,7 +333,7 @@ export function buildReviewCommand(
   const fallbackPrompt = [
     `Perform a thorough read-only code review of ${scopeDesc}.`,
     input.title ? `Review title: ${input.title}.` : "",
-    input.prompt?.trim() ? `Additional focus instructions: ${input.prompt.trim()}` : "",
+    trimmedPrompt ? `Additional focus instructions: ${trimmedPrompt}` : "",
     "Report concrete bugs, regressions, security/edge-case risks, and actionable recommendations with file paths and line numbers.",
   ]
     .filter(Boolean)

@@ -128,7 +128,7 @@ export class CodexJsonlParser {
       this.sawJsonEvent = true;
 
       const sid = extractSessionId(obj);
-      if (sid) this.sessionId = sid;
+      if (!this.sessionId && sid) this.sessionId = sid;
 
       const evt = this.processObject(obj);
       if (evt) events.push(evt);
@@ -149,7 +149,23 @@ export class CodexJsonlParser {
       return { type: topType, progressMessage: "Codex turn started" };
     }
     if (topType === "turn.completed") {
+      const lastMsg = asNonEmptyString(obj.last_agent_message);
+      if (lastMsg && this.messages.length === 0) this.messages.push(lastMsg);
       return { type: topType, progressMessage: "Codex turn completed" };
+    }
+    if (topType === "response.completed") {
+      const response = asRecord(obj.response);
+      const output = response?.output;
+      if (Array.isArray(output)) {
+        for (const entry of output) {
+          const rec = asRecord(entry);
+          if (!rec) continue;
+          const text =
+            asNonEmptyString(rec.text) ?? extractTextFromContent(rec.content);
+          if (text) this.messages.push(text);
+        }
+      }
+      return { type: topType, progressMessage: "Received Codex response" };
     }
     if (topType === "error" || topType === "turn.failed") {
       const errMsg =

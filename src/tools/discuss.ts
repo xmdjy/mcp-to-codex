@@ -62,9 +62,10 @@ export function registerDiscussTool(server: McpServer, deps: ToolRuntimeDeps): v
     async (args, extra) => {
       let tempCwd: string | undefined;
       try {
-        const cwd = args.cwd
-          ? validateWorkingDirectory(args.cwd)
-          : (tempCwd = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-codex-discuss-")));
+        const cwd =
+          args.cwd !== undefined
+            ? validateWorkingDirectory(args.cwd)
+            : (tempCwd = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-codex-discuss-")));
 
         const caps = await deps.probeCapabilities(deps.config.codexBin);
         const outputFile = caps.hasOutputLastMessage ? makeTempOutputFile() : undefined;

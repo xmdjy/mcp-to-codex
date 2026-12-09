@@ -140,4 +140,57 @@ describe("runCodexCommand", () => {
       }),
     ).rejects.toMatchObject({ code: "CODEX_NOT_FOUND" } satisfies Partial<CodexMcpError>);
   });
+
+  it("preserves JSONL error details even when stderr contains WARNING lines", async () => {
+    const { dir, script } = makeMockScript(`
+      process.stderr.write("WARNING: could not create PATH aliases\\n");
+      console.log(JSON.stringify({ type: "turn.failed", error: { message: "Invalid API key" } }));
+      process.exit(1);
+    `);
+    try {
+      let caught: CodexMcpError | null = null;
+      try {
+        await runCodexCommand({
+          codexBin: process.execPath,
+          args: [script],
+          cwd: dir,
+          timeoutSec: 10,
+          heartbeatMs: 5000,
+          logger: silentLogger,
+        });
+      } catch (err) {
+        caught = err as CodexMcpError;
+      }
+      expect(caught?.code).toBe("CODEX_EXEC_FAILED");
+      expect(caught?.message).toContain("Invalid API key");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("cancels execution via AbortSignal and returns CANCELLED with partial sessionId", async () => {
+    const { dir, script } = makeMockScript(`
+      console.log(JSON.stringify({ type: "thread.started", thread_id: "t-abort" }));
+      setTimeout(() => {}, 30000);
+    `);
+    const controller = new AbortController();
+    try {
+      const promise = runCodexCommand({
+        codexBin: process.execPath,
+        args: [script],
+        cwd: dir,
+        timeoutSec: 10,
+        heartbeatMs: 5000,
+        signal: controller.signal,
+        onProgress: () => controller.abort(),
+        logger: silentLogger,
+      });
+      await expect(promise).rejects.toMatchObject({
+        code: "CANCELLED",
+        details: { sessionId: "t-abort" },
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

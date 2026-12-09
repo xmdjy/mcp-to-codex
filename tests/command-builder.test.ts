@@ -126,9 +126,9 @@ describe("buildExecCommand", () => {
 });
 
 describe("buildReviewCommand", () => {
-  it("uses native codex exec review on modern CLI", () => {
+  it("uses native codex exec review on modern CLI when no custom prompt is given", () => {
     const cmd = buildReviewCommand(
-      { baseBranch: "main", title: "Auth refactor", prompt: "Check races" },
+      { baseBranch: "main", title: "Auth refactor" },
       MODERN_CAPS,
       "/tmp/rev.txt",
     );
@@ -139,8 +139,76 @@ describe("buildReviewCommand", () => {
     expect(cmd.args).toContain("main");
     expect(cmd.args).toContain("--title");
     expect(cmd.args).toContain("Auth refactor");
+    expect(cmd.args).not.toContain("-");
+    expect(cmd.stdinPrompt).toBeUndefined();
+  });
+
+  it("falls back to read-only codex exec when review target is combined with custom prompt", () => {
+    const cmd = buildReviewCommand(
+      { baseBranch: "main", title: "Auth refactor", prompt: "Check races" },
+      MODERN_CAPS,
+      "/tmp/rev.txt",
+    );
+    expect(cmd.degradedReviewMode).toBe(true);
+    expect(cmd.sandbox).toBe("read-only");
+    expect(cmd.args[0]).toBe("exec");
+    expect(cmd.args).not.toContain("review");
+    expect(cmd.args).toContain("-s");
+    expect(cmd.args).toContain("read-only");
+    expect(cmd.stdinPrompt).toContain("main");
+    expect(cmd.stdinPrompt).toContain("Check races");
+  });
+
+  it("uses native codex exec review with prompt only (no --uncommitted) when only prompt is given", () => {
+    const cmd = buildReviewCommand(
+      { prompt: "Review auth module for race conditions" },
+      MODERN_CAPS,
+    );
+    expect(cmd.degradedReviewMode).toBe(false);
+    expect(cmd.args.slice(0, 2)).toEqual(["exec", "review"]);
+    expect(cmd.args).not.toContain("--uncommitted");
     expect(cmd.args.at(-1)).toBe("-");
-    expect(cmd.stdinPrompt).toBe("Check races");
+    expect(cmd.stdinPrompt).toBe("Review auth module for race conditions");
+  });
+
+  it("rejects explicit uncommitted: false when no other review target or prompt is given", () => {
+    try {
+      buildReviewCommand({ uncommitted: false }, MODERN_CAPS);
+      expect.unreachable();
+    } catch (err) {
+      expect((err as CodexMcpError).code).toBe("INVALID_ARGS");
+    }
+  });
+
+  it("rejects worktree combined with sessionId in buildExecCommand", () => {
+    try {
+      buildExecCommand(
+        { prompt: "Fix", sandbox: "workspace-write", sessionId: "s-1", worktree: true },
+        MODERN_CAPS,
+      );
+      expect.unreachable();
+    } catch (err) {
+      expect((err as CodexMcpError).code).toBe("INVALID_ARGS");
+    }
+  });
+
+  it("rejects resume when hasConfigOverride is false to prevent silent sandbox bypass", () => {
+    const noConfigCaps: CodexCapabilities = { ...MODERN_CAPS, hasConfigOverride: false };
+    try {
+      buildDiscussCommand({ prompt: "Continue", sessionId: "s-1" }, noConfigCaps);
+      expect.unreachable();
+    } catch (err) {
+      expect((err as CodexMcpError).code).toBe("UNSUPPORTED_BY_CODEX_VERSION");
+    }
+  });
+
+  it("rejects sessionId starting with dash as INVALID_ARGS", () => {
+    try {
+      buildDiscussCommand({ prompt: "Hi", sessionId: "--last" }, MODERN_CAPS);
+      expect.unreachable();
+    } catch (err) {
+      expect((err as CodexMcpError).code).toBe("INVALID_ARGS");
+    }
   });
 
   it("degrades cleanly to codex exec read-only on legacy CLI without review subcommand", () => {

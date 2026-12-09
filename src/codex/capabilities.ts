@@ -36,9 +36,32 @@ export function parseCodexVersion(output: string): string | null {
   return bare ? bare[1] : null;
 }
 
+function extractCommandsSection(helpOutput: string): string {
+  const lines = helpOutput.split(/\r?\n/);
+  const collected: string[] = [];
+  let inCommands = false;
+  for (const line of lines) {
+    if (!inCommands) {
+      if (/^Commands:\s*$/.test(line)) {
+        inCommands = true;
+      }
+      continue;
+    }
+    if (line.trim() === "") {
+      if (collected.length > 0) break;
+      continue;
+    }
+    if (!/^\s/.test(line)) break;
+    collected.push(line);
+  }
+  return collected.join("\n");
+}
+
 function hasSubcommand(helpOutput: string, name: string): boolean {
-  const pattern = new RegExp(`^\\s{2,}${name}\\s+`, "m");
-  return pattern.test(helpOutput);
+  const section = extractCommandsSection(helpOutput);
+  if (!section) return false;
+  const pattern = new RegExp(`^\\s{2,}${name}(?:\\s+|$)`, "m");
+  return pattern.test(section);
 }
 
 export function parseExecHelpCapabilities(
