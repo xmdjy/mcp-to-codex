@@ -7,10 +7,12 @@ import { REASONING_EFFORT_PATTERN, type ServerConfig } from "../config.js";
 import type { Logger } from "../utils/logger.js";
 import type { CodexCapabilities } from "../codex/capabilities.js";
 import type { RunCodexOptions, RunCodexResult } from "../codex/runner.js";
-import type { SandboxMode } from "../codex/command-builder.js";
+import type { JobManager, JobResult, JobSnapshot, JobSpec } from "../codex/job-manager.js";
+import type { BuiltCodexCommand } from "../codex/command-builder.js";
 import { CodexMcpError } from "../codex/errors.js";
 
 export interface ToolRuntimeDeps {
+  jobs: JobManager;
   config: ServerConfig;
   logger: Logger;
   probeCapabilities: (codexBin: string) => Promise<CodexCapabilities>;
@@ -44,7 +46,7 @@ export const timeoutSecSchema = z
   .min(10)
   .max(1800)
   .optional()
-  .describe("Execution timeout in seconds (10-1800). Defaults to server config (300s).");
+  .describe("Execution timeout in seconds (10-1800). Defaults to server config.");
 
 export function makeTempOutputFile(): string {
   return path.join(os.tmpdir(), `mcp-to-codex-${crypto.randomUUID()}.txt`);
@@ -64,13 +66,7 @@ export function buildProgressHandler(extra: ProgressContext): RunCodexOptions["o
   };
 }
 
-export function formatSuccessResult(params: {
-  runResult: RunCodexResult;
-  sandbox: SandboxMode;
-  codexVersion: string | null;
-  includeReasoning: boolean;
-  degradedReviewMode?: boolean;
-}): CallToolResult {
+export function formatSuccessResult(params: JobResult): CallToolResult {
   const { runResult, sandbox, codexVersion, includeReasoning, degradedReviewMode } = params;
   const reasoningText =
     includeReasoning && runResult.reasoning.length > 0
@@ -121,12 +117,79 @@ export function formatErrorResult(err: unknown): CallToolResult {
     const suffix = detailLines.length > 0 ? `\n(${detailLines.join(", ")})` : "";
     return {
       isError: true,
+      structuredContent: { error: { ...err.details, code: err.code, message: err.message } },
       content: [{ type: "text", text: `[${err.code}] ${err.message}${suffix}` }],
     };
   }
   const message = err instanceof Error ? err.message : String(err);
+  return formatErrorResult(new CodexMcpError("CODEX_EXEC_FAILED", message));
+}
+
+export const waitSecSchema = z.number().int().min(0).max(120).optional()
+  .describe("Seconds to wait for a result. Use 0 to return immediately and poll with codex_job.");
+
+export async function runCommand(
+  deps: ToolRuntimeDeps,
+  context: Parameters<JobSpec["run"]>[0],
+  cwd: string,
+  args: { timeoutSec?: number; includeReasoning?: boolean },
+  build: (caps: CodexCapabilities, outputFile?: string) => BuiltCodexCommand,
+): Promise<JobResult> {
+  const caps = await deps.probeCapabilities(deps.config.codexBin);
+  context.signal.throwIfAborted();
+  const outputFile = caps.hasOutputLastMessage ? makeTempOutputFile() : undefined;
+  const cmd = build(caps, outputFile);
+  const includeReasoning = args.includeReasoning ?? false;
+  const runResult = await deps.runCommand({
+    ...context,
+    codexBin: deps.config.codexBin,
+    args: cmd.args,
+    cwd,
+    stdinPrompt: cmd.stdinPrompt,
+    outputLastMessageFile: cmd.usesOutputLastMessage ? outputFile : undefined,
+    timeoutSec: args.timeoutSec ?? deps.config.defaultTimeoutSec,
+    heartbeatMs: deps.config.heartbeatMs,
+    includeReasoning,
+    logger: deps.logger,
+  });
   return {
-    isError: true,
-    content: [{ type: "text", text: `[CODEX_EXEC_FAILED] ${message}` }],
+    runResult, sandbox: cmd.sandbox, codexVersion: caps.version, includeReasoning,
+    degradedReviewMode: cmd.degradedReviewMode,
   };
+}
+
+export function formatJobResult(snapshot: JobSnapshot): CallToolResult {
+  const { jobId, tool, state, summary } = snapshot;
+  const info = { jobId, tool, state, summary };
+  if (snapshot.state === "running") {
+    const structuredContent = {
+      ...info,
+      nextAction: "codex_job",
+      suggestedArgs: { jobId, action: "wait", waitSec: 120 },
+    };
+    return { isError: false, structuredContent, content: [{ type: "text", text: JSON.stringify(structuredContent) }] };
+  }
+  const response = snapshot.state === "completed"
+    ? formatSuccessResult({ ...snapshot.result, degradedReviewMode: tool === "codex_review" ? snapshot.result.degradedReviewMode : undefined })
+    : formatErrorResult(snapshot.error);
+  return { ...response, structuredContent: { ...info, ...response.structuredContent } };
+}
+
+export async function submitJob(
+  deps: ToolRuntimeDeps, extra: ProgressContext, waitSec: number | undefined, spec: JobSpec,
+): Promise<CallToolResult> {
+  const { jobs, config } = deps;
+  const jobId = jobs.submit(spec);
+  // Only the submitting request owns cancellation until the first response.
+  const abort = () => { void jobs.cancel(jobId); };
+  if (extra.signal?.aborted) abort();
+  else extra.signal?.addEventListener("abort", abort, { once: true });
+  try {
+    const snapshot = await jobs.wait(jobId, waitSec ?? config.defaultWaitSec, {
+      signal: extra.signal, onProgress: buildProgressHandler(extra),
+    });
+    return formatJobResult(snapshot);
+  } finally {
+    extra.signal?.removeEventListener("abort", abort);
+  }
 }

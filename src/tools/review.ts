@@ -3,10 +3,10 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { buildReviewCommand } from "../codex/command-builder.js";
 import { validateWorkingDirectory } from "../utils/path-guard.js";
 import {
-  buildProgressHandler,
+  submitJob,
+  runCommand,
+  waitSecSchema,
   formatErrorResult,
-  formatSuccessResult,
-  makeTempOutputFile,
   reasoningEffortSchema,
   timeoutSecSchema,
   type ProgressContext,
@@ -34,6 +34,7 @@ export const reviewInputSchema = {
   model: z.string().optional().describe("Optional Codex model override."),
   reasoningEffort: reasoningEffortSchema,
   timeoutSec: timeoutSecSchema,
+  waitSec: waitSecSchema,
 };
 
 export function registerReviewTool(server: McpServer, deps: ToolRuntimeDeps): void {
@@ -54,41 +55,25 @@ export function registerReviewTool(server: McpServer, deps: ToolRuntimeDeps): vo
     async (args, extra) => {
       try {
         const cwd = validateWorkingDirectory(args.cwd);
-        const caps = await deps.probeCapabilities(deps.config.codexBin);
-        const outputFile = caps.hasOutputLastMessage ? makeTempOutputFile() : undefined;
-        const cmd = buildReviewCommand(
-          {
-            uncommitted: args.uncommitted,
-            baseBranch: args.baseBranch,
-            commit: args.commit,
-            title: args.title,
-            prompt: args.prompt,
-            model: args.model ?? deps.config.defaultModel,
-            reasoningEffort: args.reasoningEffort ?? deps.config.defaultReasoningEffort,
-          },
-          caps,
-          outputFile,
-        );
-
-        const runResult = await deps.runCommand({
-          codexBin: deps.config.codexBin,
-          args: cmd.args,
+        return await submitJob(deps, extra as ProgressContext, args.waitSec, {
+          tool: "codex_review",
           cwd,
-          stdinPrompt: cmd.stdinPrompt,
-          outputLastMessageFile: cmd.usesOutputLastMessage ? outputFile : undefined,
-          timeoutSec: args.timeoutSec ?? deps.config.defaultTimeoutSec,
-          heartbeatMs: deps.config.heartbeatMs,
-          signal: (extra as ProgressContext).signal,
-          onProgress: buildProgressHandler(extra as ProgressContext),
-          logger: deps.logger,
-        });
-
-        return formatSuccessResult({
-          runResult,
-          sandbox: cmd.sandbox,
-          codexVersion: caps.version,
-          includeReasoning: false,
-          degradedReviewMode: cmd.degradedReviewMode,
+          sandbox: "read-only",
+          run: context => runCommand(deps, context, cwd, args, (caps, outputFile) =>
+            buildReviewCommand(
+              {
+                uncommitted: args.uncommitted,
+                baseBranch: args.baseBranch,
+                commit: args.commit,
+                title: args.title,
+                prompt: args.prompt,
+                model: args.model ?? deps.config.defaultModel,
+                reasoningEffort: args.reasoningEffort ?? deps.config.defaultReasoningEffort,
+              },
+              caps,
+              outputFile,
+            ),
+          ),
         });
       } catch (err) {
         return formatErrorResult(err);

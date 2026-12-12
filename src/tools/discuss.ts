@@ -6,10 +6,10 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { buildDiscussCommand } from "../codex/command-builder.js";
 import { validateWorkingDirectory } from "../utils/path-guard.js";
 import {
-  buildProgressHandler,
+  submitJob,
+  runCommand,
+  waitSecSchema,
   formatErrorResult,
-  formatSuccessResult,
-  makeTempOutputFile,
   reasoningEffortSchema,
   timeoutSecSchema,
   type ProgressContext,
@@ -42,6 +42,7 @@ export const discussInputSchema = {
     .default(false)
     .describe("Include condensed reasoning steps in the output."),
   timeoutSec: timeoutSecSchema,
+  waitSec: waitSecSchema,
 };
 
 export function registerDiscussTool(server: McpServer, deps: ToolRuntimeDeps): void {
@@ -60,54 +61,38 @@ export function registerDiscussTool(server: McpServer, deps: ToolRuntimeDeps): v
       },
     },
     async (args, extra) => {
-      let tempCwd: string | undefined;
       try {
-        const cwd =
-          args.cwd !== undefined
-            ? validateWorkingDirectory(args.cwd)
-            : (tempCwd = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-codex-discuss-")));
-
-        const caps = await deps.probeCapabilities(deps.config.codexBin);
-        const outputFile = caps.hasOutputLastMessage ? makeTempOutputFile() : undefined;
-        const cmd = buildDiscussCommand(
-          {
-            prompt: args.prompt,
-            sessionId: args.sessionId,
-            forkFromSessionId: args.forkFromSessionId,
-            perspective: args.perspective,
-            model: args.model ?? deps.config.defaultModel,
-            reasoningEffort: args.reasoningEffort ?? deps.config.defaultReasoningEffort,
-            skipGitRepoCheck: !args.cwd,
-          },
-          caps,
-          outputFile,
-        );
-
-        const runResult = await deps.runCommand({
-          codexBin: deps.config.codexBin,
-          args: cmd.args,
+        const cwd = args.cwd === undefined ? undefined : validateWorkingDirectory(args.cwd);
+        return await submitJob(deps, extra as ProgressContext, args.waitSec, {
+          tool: "codex_discuss",
           cwd,
-          stdinPrompt: cmd.stdinPrompt,
-          outputLastMessageFile: cmd.usesOutputLastMessage ? outputFile : undefined,
-          timeoutSec: args.timeoutSec ?? deps.config.defaultTimeoutSec,
-          heartbeatMs: deps.config.heartbeatMs,
-          signal: (extra as ProgressContext).signal,
-          onProgress: buildProgressHandler(extra as ProgressContext),
-          logger: deps.logger,
-        });
-
-        return formatSuccessResult({
-          runResult,
-          sandbox: cmd.sandbox,
-          codexVersion: caps.version,
-          includeReasoning: args.includeReasoning ?? false,
+          sessionId: args.sessionId,
+          sandbox: "read-only",
+          async run(context) {
+            const directory = cwd ?? fs.mkdtempSync(path.join(os.tmpdir(), "mcp-codex-discuss-"));
+            try {
+              return await runCommand(deps, context, directory, args, (caps, outputFile) =>
+                buildDiscussCommand(
+                  {
+                    prompt: args.prompt,
+                    sessionId: args.sessionId,
+                    forkFromSessionId: args.forkFromSessionId,
+                    perspective: args.perspective,
+                    model: args.model ?? deps.config.defaultModel,
+                    reasoningEffort: args.reasoningEffort ?? deps.config.defaultReasoningEffort,
+                    skipGitRepoCheck: !args.cwd,
+                  },
+                  caps,
+                  outputFile,
+                ),
+              );
+            } finally {
+              if (!cwd) fs.rmSync(directory, { recursive: true, force: true });
+            }
+          },
         });
       } catch (err) {
         return formatErrorResult(err);
-      } finally {
-        if (tempCwd) {
-          fs.rmSync(tempCwd, { recursive: true, force: true });
-        }
       }
     },
   );

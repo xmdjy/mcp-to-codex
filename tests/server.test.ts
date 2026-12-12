@@ -31,9 +31,10 @@ const silentLogger = createLogger(
 
 async function setupClientAndServer(
   runImpl: (opts: RunCodexOptions) => Promise<RunCodexResult>,
+  config = loadConfig({}),
 ) {
   const server = createMcpCodexServer({
-    config: loadConfig({}),
+    config,
     logger: silentLogger,
     probeCapabilities: async () => MOCK_CAPS,
     runCommand: runImpl,
@@ -48,7 +49,7 @@ async function setupClientAndServer(
 }
 
 describe("MCP Server integration", () => {
-  it("lists exactly 3 tools with expected readOnlyHint annotations", async () => {
+  it("lists exactly 4 tools with expected readOnlyHint annotations", async () => {
     const { client } = await setupClientAndServer(async () => ({
       sessionId: "s-1",
       reply: "ok",
@@ -59,7 +60,7 @@ describe("MCP Server integration", () => {
 
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    expect(names).toEqual(["codex_discuss", "codex_exec", "codex_review"]);
+    expect(names).toEqual(["codex_discuss", "codex_exec", "codex_job", "codex_review"]);
 
     const discuss = tools.find((t) => t.name === "codex_discuss");
     const exec = tools.find((t) => t.name === "codex_exec");
@@ -68,6 +69,9 @@ describe("MCP Server integration", () => {
     expect(discuss?.annotations?.readOnlyHint).toBe(true);
     expect(review?.annotations?.readOnlyHint).toBe(true);
     expect(exec?.annotations?.readOnlyHint).toBe(false);
+    expect(tools.find(t => t.name === "codex_job")?.annotations).toEqual({
+      readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false,
+    });
   });
 
   it("runs codex_discuss without cwd using a temporary directory and cleans it up", async () => {
@@ -218,4 +222,122 @@ describe("MCP Server integration", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+});
+
+const success = { sessionId: null, reply: "finished", reasoning: [], exitCode: 0, durationMs: 5 };
+
+it("keeps discussion cwd until background completion and supports repeated reads", async () => {
+  const gate = Promise.withResolvers<RunCodexResult>();
+  const started = Promise.withResolvers<string>();
+  const { client } = await setupClientAndServer(async ({ cwd }) => {
+    started.resolve(cwd);
+    return gate.promise;
+  });
+  const first = await client.callTool({ name: "codex_discuss", arguments: { prompt: "hi", waitSec: 0 } });
+  const jobId = first.structuredContent?.jobId;
+  expect(first).toMatchObject({ isError: false, structuredContent: {
+    state: "running", nextAction: "codex_job", suggestedArgs: { jobId, action: "wait", waitSec: 120 },
+  } });
+  const cwd = await started.promise;
+  expect(fs.existsSync(cwd)).toBe(true);
+  const job = (args: Record<string, unknown>) => client.callTool({ name: "codex_job", arguments: { jobId, ...args } });
+  for (const action of ["cancel", "status"]) {
+    expect((await job({ action, waitSec: 0 })).structuredContent).toMatchObject({ error: { code: "INVALID_ARGS" } });
+  }
+  expect((await job({ action: "status" })).structuredContent).toMatchObject({ state: "running" });
+  gate.resolve(success);
+  const done = await job({});
+  expect(done.structuredContent).toMatchObject({ state: "completed", reply: "finished" });
+  expect(fs.existsSync(cwd)).toBe(false);
+  expect(await job({ action: "cancel" })).toEqual(done);
+}, 2000);
+
+it("denies full access by default before launching Codex", async () => {
+  let runs = 0;
+  const { client } = await setupClientAndServer(async () => { runs++; return success; });
+  const denied = await client.callTool({ name: "codex_exec", arguments: {
+    cwd: ".", prompt: "hi", sandbox: "danger-full-access", waitSec: 0,
+  } });
+  expect(denied).toMatchObject({ isError: true, structuredContent: { error: { code: "POLICY_DENIED", message: expect.any(String) } } });
+  expect(runs).toBe(0);
+});
+
+it("cancels a background review through codex_job", async () => {
+  const { client } = await setupClientAndServer(async ({ signal }) => {
+    await new Promise(resolve => signal!.addEventListener("abort", resolve));
+    return success;
+  });
+  const first = await client.callTool({ name: "codex_review", arguments: { cwd: ".", waitSec: 0 } });
+  const jobId = first.structuredContent?.jobId;
+  const cancel = await client.callTool({ name: "codex_job", arguments: { jobId, action: "cancel" } });
+  expect(cancel.structuredContent).toMatchObject({ state: "cancelled", error: { code: "CANCELLED" } });
+}, 2000);
+
+it("applies configured wait and sandbox opt-in, and exposes admission errors across tools", async () => {
+  const gate = Promise.withResolvers<RunCodexResult>();
+  const { client, server } = await setupClientAndServer(async () => gate.promise, {
+    ...loadConfig({}), defaultWaitSec: 0, allowDangerFullAccess: true, maxConcurrentJobs: 1,
+  });
+  const exec = (args: Record<string, unknown>) => client.callTool({
+    name: "codex_exec", arguments: { prompt: "hi", cwd: ".", ...args },
+  });
+  try {
+    const first = await exec({ sessionId: "session", sandbox: "danger-full-access" });
+    expect(first.structuredContent).toMatchObject({ state: "running" });
+    const sameSession = await client.callTool({
+      name: "codex_discuss", arguments: { prompt: "hi", sessionId: " session " },
+    });
+    expect(sameSession.structuredContent).toMatchObject({ error: { code: "SESSION_BUSY" } });
+    expect((await exec({ sandbox: "workspace-write", cwd: process.cwd() })).structuredContent)
+      .toMatchObject({ error: { code: "WORKSPACE_BUSY" } });
+    expect((await exec({ sandbox: "workspace-write", worktree: true })).structuredContent)
+      .toMatchObject({ error: { code: "BUSY" } });
+  } finally {
+    gate.resolve(success);
+    await server.close();
+  }
+});
+
+it("aborts an initial request cancelled before handoff", async () => {
+  const started = Promise.withResolvers<void>();
+  const stopped = Promise.withResolvers<void>();
+  const { client } = await setupClientAndServer(async ({ signal }) => {
+    signal!.addEventListener("abort", () => stopped.resolve());
+    started.resolve();
+    await stopped.promise;
+    return success;
+  });
+  const controller = new AbortController();
+  const pending = client.callTool({ name: "codex_exec", arguments: { prompt: "hi", cwd: "." } },
+    undefined, { signal: controller.signal });
+  await started.promise;
+  controller.abort();
+  await expect(pending).rejects.toThrow();
+  await stopped.promise;
+});
+
+it("does not abort after handoff until the server closes", async () => {
+  const started = Promise.withResolvers<AbortSignal>();
+  const { client, server } = await setupClientAndServer(async ({ signal }) => {
+    started.resolve(signal!);
+    await new Promise(resolve => signal!.addEventListener("abort", resolve));
+    return success;
+  });
+  const initial = new AbortController();
+  const first = await client.callTool({ name: "codex_exec", arguments: { prompt: "hi", cwd: ".", waitSec: 0 } },
+    undefined, { signal: initial.signal });
+  initial.abort();
+  const signal = await started.promise;
+  const poll = new AbortController();
+  const jobId = first.structuredContent?.jobId as string;
+  const pending = client.callTool({ name: "codex_job", arguments: { jobId } }, undefined, { signal: poll.signal });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  poll.abort();
+  await expect(pending).rejects.toThrow();
+  const status = await client.callTool({ name: "codex_job", arguments: { jobId, action: "status" } });
+  expect(status.structuredContent).toMatchObject({ state: "running" });
+  expect(signal.aborted).toBe(false);
+  await server.close();
+  expect(signal.aborted).toBe(true);
+  expect(server.jobs.status(jobId).state).toBe("cancelled");
 });

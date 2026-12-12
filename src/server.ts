@@ -8,9 +8,27 @@ import { registerDiscussTool } from "./tools/discuss.js";
 import { registerExecTool } from "./tools/exec.js";
 import { registerReviewTool } from "./tools/review.js";
 
+import { JobManager } from "./codex/job-manager.js";
+import { registerJobTool } from "./tools/job.js";
+
+class CodexServer extends McpServer {
+  constructor(readonly jobs: JobManager) {
+    super({ name: "mcp-to-codex", version: "0.1.0" });
+  }
+
+  override async close(): Promise<void> {
+    const shutdown = this.jobs.shutdown();
+    try {
+      await super.close();
+    } finally {
+      await shutdown;
+    }
+  }
+}
+
 export function createMcpCodexServer(
   overrides: Partial<ToolRuntimeDeps> = {},
-): McpServer {
+): CodexServer {
   const baseConfig = overrides.config ?? loadConfig();
   const config = {
     ...baseConfig,
@@ -18,17 +36,15 @@ export function createMcpCodexServer(
   };
   const logger = overrides.logger ?? createLogger(config.logLevel);
   const deps: ToolRuntimeDeps = {
+    jobs: overrides.jobs ?? new JobManager(config),
     config,
     logger,
     probeCapabilities: overrides.probeCapabilities ?? probeCodexCapabilities,
     runCommand: overrides.runCommand ?? runCodexCommand,
   };
 
-  const server = new McpServer({
-    name: "mcp-to-codex",
-    version: "0.1.0",
-  });
-
+  const server = new CodexServer(deps.jobs);
+  registerJobTool(server, deps);
   registerDiscussTool(server, deps);
   registerExecTool(server, deps);
   registerReviewTool(server, deps);
