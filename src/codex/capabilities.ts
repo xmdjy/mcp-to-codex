@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { spawn } from "cross-spawn";
 import { CodexMcpError } from "./errors.js";
 
@@ -24,6 +27,59 @@ const cache = new Map<string, CodexCapabilities>();
 
 export function clearCapabilitiesCache(): void {
   cache.clear();
+}
+
+function parseSemverTuple(name: string): [number, number, number] | null {
+  const m = name.match(/^v?(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function compareSemverDesc(a: [number, number, number], b: [number, number, number]): number {
+  if (a[0] !== b[0]) return b[0] - a[0];
+  if (a[1] !== b[1]) return b[1] - a[1];
+  return b[2] - a[2];
+}
+
+/**
+ * When configuredBin is "codex" or "auto", prefers the newest Codex App managed
+ * daemon release under `$CODEX_HOME/packages/app-server-daemon/releases/<ver>/bin/codex`
+ * so `mcp-to-codex` stays in sync with models configured by Codex Desktop App.
+ * Explicit custom paths are returned unchanged.
+ */
+export function resolveCodexBin(
+  configuredBin: string,
+  codexHome: string = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex"),
+): string {
+  const trimmed = configuredBin.trim();
+  if (trimmed !== "codex" && trimmed !== "auto") {
+    return trimmed;
+  }
+
+  const releasesDir = path.join(codexHome, "packages", "app-server-daemon", "releases");
+  const binName = process.platform === "win32" ? "codex.exe" : "codex";
+
+  try {
+    const entries = fs.readdirSync(releasesDir, { withFileTypes: true });
+    const candidates: Array<{ ver: [number, number, number]; binPath: string }> = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const ver = parseSemverTuple(entry.name);
+      if (!ver) continue;
+      const binPath = path.join(releasesDir, entry.name, "bin", binName);
+      if (fs.existsSync(binPath)) {
+        candidates.push({ ver, binPath });
+      }
+    }
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => compareSemverDesc(a.ver, b.ver));
+      return candidates[0].binPath;
+    }
+  } catch {
+    // releasesDir does not exist or is unreadable; fall back to PATH "codex"
+  }
+
+  return "codex";
 }
 
 export function parseCodexVersion(output: string): string | null {

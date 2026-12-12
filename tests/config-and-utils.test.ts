@@ -25,7 +25,7 @@ describe("loadConfig", () => {
     const cfg = loadConfig({
       CODEX_BIN: "/opt/homebrew/bin/codex",
       CODEX_MCP_DEFAULT_MODEL: "gpt-5-codex",
-      CODEX_MCP_DEFAULT_REASONING_EFFORT: "high",
+      CODEX_MCP_DEFAULT_REASONING_EFFORT: "xhigh",
       CODEX_MCP_TIMEOUT_SEC: "600",
       CODEX_MCP_HEARTBEAT_MS: "5000",
       CODEX_MCP_LOG_LEVEL: "debug",
@@ -33,11 +33,18 @@ describe("loadConfig", () => {
     expect(cfg).toEqual({
       codexBin: "/opt/homebrew/bin/codex",
       defaultModel: "gpt-5-codex",
-      defaultReasoningEffort: "high",
+      defaultReasoningEffort: "xhigh",
       defaultTimeoutSec: 600,
       heartbeatMs: 5000,
       logLevel: "debug",
     });
+  });
+
+  it("ignores unsafe reasoning effort values containing quotes or spaces", () => {
+    const cfg = loadConfig({
+      CODEX_MCP_DEFAULT_REASONING_EFFORT: 'high"; rm -rf /',
+    });
+    expect(cfg.defaultReasoningEffort).toBeUndefined();
   });
 });
 

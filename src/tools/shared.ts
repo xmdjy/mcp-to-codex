@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import type { ServerConfig } from "../config.js";
+import { REASONING_EFFORT_PATTERN, type ServerConfig } from "../config.js";
 import type { Logger } from "../utils/logger.js";
 import type { CodexCapabilities } from "../codex/capabilities.js";
 import type { RunCodexOptions, RunCodexResult } from "../codex/runner.js";
@@ -27,9 +27,16 @@ export interface ProgressContext {
 }
 
 export const reasoningEffortSchema = z
-  .enum(["low", "medium", "high"])
+  .string()
+  .trim()
+  .regex(
+    REASONING_EFFORT_PATTERN,
+    "Reasoning effort must contain only letters, digits, hyphens, or underscores.",
+  )
   .optional()
-  .describe("Reasoning effort override for Codex (low, medium, high).");
+  .describe(
+    "Reasoning effort override for Codex (e.g. minimal, low, medium, high, xhigh, max, ultra, persistent).",
+  );
 
 export const timeoutSecSchema = z
   .number()

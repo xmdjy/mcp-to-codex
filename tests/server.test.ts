@@ -72,8 +72,10 @@ describe("MCP Server integration", () => {
 
   it("runs codex_discuss without cwd using a temporary directory and cleans it up", async () => {
     let observedCwd = "";
+    let observedArgs: string[] = [];
     const { client } = await setupClientAndServer(async (opts) => {
       observedCwd = opts.cwd;
+      observedArgs = opts.args;
       expect(fs.existsSync(observedCwd)).toBe(true);
       expect(opts.args).toContain("read-only");
       return {
@@ -90,11 +92,15 @@ describe("MCP Server integration", () => {
       arguments: {
         prompt: "How should we design the plugin system?",
         perspective: "architect",
+        model: "gpt-6.3-astra",
+        reasoningEffort: "xhigh",
         includeReasoning: true,
       },
     });
 
     expect(result.isError).not.toBe(true);
+    expect(observedArgs).toContain('model_reasoning_effort="xhigh"');
+    expect(observedArgs).toContain("gpt-6.3-astra");
     expect(fs.existsSync(observedCwd)).toBe(false);
     expect(result.structuredContent).toMatchObject({
       sessionId: "disc-1",

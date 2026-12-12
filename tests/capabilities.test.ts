@@ -1,9 +1,13 @@
 import { describe, it, expect, beforeEach } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   parseCodexVersion,
   parseExecHelpCapabilities,
   probeCodexCapabilities,
   clearCapabilitiesCache,
+  resolveCodexBin,
 } from "../src/codex/capabilities.js";
 import { CodexMcpError } from "../src/codex/errors.js";
 
@@ -147,5 +151,32 @@ describe("probeCodexCapabilities", () => {
     await expect(probeCodexCapabilities("missing-codex", enoentRunner)).rejects.toMatchObject({
       code: "CODEX_NOT_FOUND",
     } satisfies Partial<CodexMcpError>);
+  });
+});
+
+describe("resolveCodexBin", () => {
+  it("picks the newest semver release under CODEX_HOME app-server-daemon when configuredBin is auto or codex", () => {
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-codex-home-"));
+    try {
+      const r1 = path.join(fakeHome, "packages", "app-server-daemon", "releases", "0.177.1-aarch64-apple-darwin", "bin");
+      const r2 = path.join(fakeHome, "packages", "app-server-daemon", "releases", "0.177.3-aarch64-apple-darwin", "bin");
+      fs.mkdirSync(r1, { recursive: true });
+      fs.mkdirSync(r2, { recursive: true });
+      fs.writeFileSync(path.join(r1, "codex"), "");
+      fs.writeFileSync(path.join(r2, "codex"), "");
+
+      expect(resolveCodexBin("auto", fakeHome)).toBe(path.join(r2, "codex"));
+      expect(resolveCodexBin("codex", fakeHome)).toBe(path.join(r2, "codex"));
+    } finally {
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves explicit custom binary paths untouched", () => {
+    expect(resolveCodexBin("/custom/bin/codex", "/nonexistent")).toBe("/custom/bin/codex");
+  });
+
+  it("falls back to 'codex' when auto finds no daemon releases", () => {
+    expect(resolveCodexBin("auto", "/nonexistent-codex-home")).toBe("codex");
   });
 });
