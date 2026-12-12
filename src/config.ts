@@ -1,8 +1,12 @@
+import fs from "node:fs";
+import path from "node:path";
+
 export type ReasoningEffort = string;
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
 export interface ServerConfig {
   codexBin: string;
+  allowedRoots?: string[];
   defaultModel?: string;
   defaultReasoningEffort?: ReasoningEffort;
   defaultTimeoutSec: number;
@@ -39,6 +43,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     return value;
   }
 
+  const allowedRoots = env.CODEX_MCP_ALLOWED_ROOTS?.split(path.delimiter).map(entry => {
+    const root = entry.trim();
+    try {
+      if (root) {
+        const real = fs.realpathSync(root);
+        if (fs.statSync(real).isDirectory()) return real;
+      }
+    } catch {
+      // Report all invalid entries with the configuration key below.
+    }
+    throw new Error(`CODEX_MCP_ALLOWED_ROOTS requires existing, non-empty directories. Invalid entry: "${entry}"`);
+  });
+
   const danger = env.CODEX_MCP_ALLOW_DANGER_FULL_ACCESS;
   if (danger !== undefined && danger !== "true" && danger !== "false") {
     throw new Error("CODEX_MCP_ALLOW_DANGER_FULL_ACCESS must be true or false.");
@@ -48,6 +65,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const logRaw = env.CODEX_MCP_LOG_LEVEL?.trim() as LogLevel | undefined;
 
   return {
+    allowedRoots,
     codexBin: env.CODEX_BIN?.trim() || "codex",
     defaultModel: env.CODEX_MCP_DEFAULT_MODEL?.trim() || undefined,
     defaultReasoningEffort:

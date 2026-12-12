@@ -2,28 +2,34 @@ import fs from "node:fs";
 import path from "node:path";
 import { CodexMcpError } from "../codex/errors.js";
 
-export function validateWorkingDirectory(cwd: string): string {
-  const trimmed = cwd.trim();
-  if (!trimmed) {
-    throw new CodexMcpError("INVALID_CWD", "Working directory (cwd) cannot be empty.");
-  }
-  const resolved = path.resolve(trimmed);
+export function validateAllowedPath(
+  targetPath: string,
+  allowedRoots?: string[],
+  kind: "directory" | "file" | "cwd" = "directory",
+): string {
+  const code = kind === "cwd" ? "INVALID_CWD" : "INVALID_ARGS";
+  if (!targetPath.trim()) throw new CodexMcpError(code, "Path cannot be empty.");
+  let real: string;
   let stat: fs.Stats;
   try {
-    stat = fs.statSync(resolved);
+    real = fs.realpathSync(targetPath);
+    stat = fs.statSync(real);
   } catch {
-    throw new CodexMcpError(
-      "INVALID_CWD",
-      `Working directory does not exist: ${resolved}`,
-      { cwd: resolved },
-    );
+    throw new CodexMcpError(code, `Cannot resolve ${kind} path: ${targetPath}`);
   }
-  if (!stat.isDirectory()) {
-    throw new CodexMcpError(
-      "INVALID_CWD",
-      `Working directory path is not a directory: ${resolved}`,
-      { cwd: resolved },
-    );
+
+  if (allowedRoots && !allowedRoots.some(root => {
+    const relative = path.relative(root, real);
+    return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep);
+  })) {
+    throw new CodexMcpError("POLICY_DENIED", `Path outside allowed roots: ${real}`);
   }
-  return resolved;
+  if (kind === "file" ? !stat.isFile() : !stat.isDirectory()) {
+    throw new CodexMcpError(code, `Expected a ${kind === "file" ? "file" : "directory"}: ${real}`);
+  }
+  return real;
+}
+
+export function validateWorkingDirectory(cwd: string, allowedRoots?: string[]): string {
+  return validateAllowedPath(cwd.trim(), allowedRoots, "cwd");
 }

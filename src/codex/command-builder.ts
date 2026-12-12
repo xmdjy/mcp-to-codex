@@ -1,4 +1,4 @@
-import type { CodexCapabilities } from "./capabilities.js";
+import type { CodexCapabilities, SubcommandCapabilities } from "./capabilities.js";
 import type { ReasoningEffort } from "../config.js";
 import { CodexMcpError } from "./errors.js";
 
@@ -9,6 +9,7 @@ export interface BuiltCodexCommand {
   stdinPrompt?: string;
   sandbox: SandboxMode;
   degradedReviewMode: boolean;
+  degradationReason?: "NO_NATIVE_REVIEW" | "NO_CONFIG_OVERRIDE" | "TARGET_WITH_CUSTOM_PROMPT";
   usesOutputLastMessage: boolean;
 }
 
@@ -60,7 +61,7 @@ function assertSupported(
 
 function appendCommonFlags(
   args: string[],
-  caps: CodexCapabilities,
+  caps: SubcommandCapabilities,
   opts: {
     model?: string;
     reasoningEffort?: ReasoningEffort;
@@ -69,16 +70,16 @@ function appendCommonFlags(
   },
 ): boolean {
   if (caps.jsonFlag) args.push(caps.jsonFlag);
-  if (opts.model) args.push("-m", opts.model);
+  if (opts.model && caps.modelFlag !== null) args.push(caps.modelFlag ?? "-m", opts.model);
   if (opts.reasoningEffort && caps.hasConfigOverride) {
-    args.push("-c", `model_reasoning_effort="${opts.reasoningEffort}"`);
+    args.push(caps.configFlag ?? "-c", `model_reasoning_effort="${opts.reasoningEffort}"`);
   }
   if (opts.skipGitRepoCheck && caps.hasSkipGitRepoCheck) {
     args.push("--skip-git-repo-check");
   }
   let usesOutputLastMessage = false;
   if (opts.outputFile && caps.hasOutputLastMessage) {
-    args.push("-o", opts.outputFile);
+    args.push(caps.outputFlag ?? "-o", opts.outputFile);
     usesOutputLastMessage = true;
   }
   return usesOutputLastMessage;
@@ -125,9 +126,10 @@ export function buildDiscussCommand(
   if (input.forkFromSessionId !== undefined) {
     const forkId = validateSessionId(input.forkFromSessionId, "forkFromSessionId");
     assertSupported(caps.hasFork, "`codex exec fork`", caps);
-    assertSupported(caps.hasConfigOverride, "`-c sandbox_mode=...` for fork", caps);
-    args.push("fork", "-c", 'sandbox_mode="read-only"');
-    const usesOutputLastMessage = appendCommonFlags(args, caps, {
+    const flags = caps.subcommands?.fork ?? caps;
+    assertSupported(flags.hasConfigOverride, "`-c sandbox_mode=...` for fork", caps);
+    args.push("fork", flags.configFlag ?? "-c", 'sandbox_mode="read-only"');
+    const usesOutputLastMessage = appendCommonFlags(args, flags, {
       model: input.model,
       reasoningEffort: input.reasoningEffort,
       skipGitRepoCheck: input.skipGitRepoCheck,
@@ -146,9 +148,10 @@ export function buildDiscussCommand(
   if (input.sessionId !== undefined) {
     const resumeId = validateSessionId(input.sessionId, "sessionId");
     assertSupported(caps.hasResume, "`codex exec resume`", caps);
-    assertSupported(caps.hasConfigOverride, "`-c sandbox_mode=...` for resume", caps);
-    args.push("resume", "-c", 'sandbox_mode="read-only"');
-    const usesOutputLastMessage = appendCommonFlags(args, caps, {
+    const flags = caps.subcommands?.resume ?? caps;
+    assertSupported(flags.hasConfigOverride, "`-c sandbox_mode=...` for resume", caps);
+    args.push("resume", flags.configFlag ?? "-c", 'sandbox_mode="read-only"');
+    const usesOutputLastMessage = appendCommonFlags(args, flags, {
       model: input.model,
       reasoningEffort: input.reasoningEffort,
       skipGitRepoCheck: input.skipGitRepoCheck,
@@ -202,18 +205,22 @@ export function buildExecCommand(
     }
     assertSupported(caps.hasAddDir, "`--add-dir`", caps);
   }
-  if (input.images?.length) assertSupported(caps.hasImageFlag, "`--image`", caps);
+  if (input.images?.length) {
+    const flags = input.sessionId !== undefined ? caps.subcommands?.resume ?? caps : caps;
+    assertSupported(flags.hasImageFlag, "`--image`", caps);
+  }
 
   const args: string[] = ["exec"];
   if (input.sessionId !== undefined) {
     const resumeId = validateSessionId(input.sessionId, "sessionId");
     assertSupported(caps.hasResume, "`codex exec resume`", caps);
-    assertSupported(caps.hasConfigOverride, "`-c sandbox_mode=...` for resume", caps);
-    args.push("resume", "-c", `sandbox_mode="${input.sandbox}"`);
+    const flags = caps.subcommands?.resume ?? caps;
+    assertSupported(flags.hasConfigOverride, "`-c sandbox_mode=...` for resume", caps);
+    args.push("resume", flags.configFlag ?? "-c", `sandbox_mode="${input.sandbox}"`);
     if (input.images?.length) {
-      for (const img of input.images) args.push("-i", img);
+      for (const img of input.images) args.push(flags.imageFlag ?? "-i", img);
     }
-    const usesOutputLastMessage = appendCommonFlags(args, caps, {
+    const usesOutputLastMessage = appendCommonFlags(args, flags, {
       model: input.model,
       reasoningEffort: input.reasoningEffort,
       skipGitRepoCheck: input.skipGitRepoCheck,
@@ -272,49 +279,34 @@ export function buildReviewCommand(
     );
   }
 
-  if (input.uncommitted === false && targetCount === 0 && !trimmedPrompt) {
+  if (input.uncommitted === false && targetCount === 0) {
     throw new CodexMcpError(
       "INVALID_ARGS",
-      "Review target cannot be empty when uncommitted is explicitly false. Provide baseBranch, commit, or prompt.",
+      "Review target cannot be empty when uncommitted is explicitly false. Provide baseBranch or commit.",
     );
   }
 
-  const useUncommitted =
-    targetCount === 0 && !trimmedPrompt ? true : input.uncommitted === true;
-
-  const hasExplicitTargetFlag = useUncommitted || Boolean(input.baseBranch) || Boolean(input.commit);
+  const useUncommitted = !input.baseBranch && !input.commit;
   const sandbox: SandboxMode = "read-only";
+  const flags = caps.subcommands?.review ?? caps;
+  // Native review cannot combine a target with positional focus instructions.
+  const degradationReason = trimmedPrompt ? "TARGET_WITH_CUSTOM_PROMPT"
+    : !caps.hasReview ? "NO_NATIVE_REVIEW"
+    : !flags.hasConfigOverride ? "NO_CONFIG_OVERRIDE"
+    : undefined;
 
-  // Native `codex exec review` requires `-c sandbox_mode="read-only"` and does not allow
-  // combining target flags (--uncommitted/--base/--commit) with a positional [PROMPT].
-  const canUseNativeReview =
-    caps.hasReview &&
-    caps.hasConfigOverride &&
-    !(hasExplicitTargetFlag && Boolean(trimmedPrompt));
-
-  if (canUseNativeReview) {
-    const args: string[] = ["exec", "review", "-c", 'sandbox_mode="read-only"'];
+  if (!degradationReason) {
+    const args: string[] = ["exec", "review", flags.configFlag ?? "-c", 'sandbox_mode="read-only"'];
     if (useUncommitted) args.push("--uncommitted");
     if (input.baseBranch) args.push("--base", input.baseBranch);
     if (input.commit) args.push("--commit", input.commit);
     if (input.title) args.push("--title", input.title);
 
-    const usesOutputLastMessage = appendCommonFlags(args, caps, {
+    const usesOutputLastMessage = appendCommonFlags(args, flags, {
       model: input.model,
       reasoningEffort: input.reasoningEffort,
       outputFile,
     });
-
-    if (trimmedPrompt) {
-      args.push("-");
-      return {
-        args,
-        stdinPrompt: trimmedPrompt,
-        sandbox,
-        degradedReviewMode: false,
-        usesOutputLastMessage,
-      };
-    }
 
     return {
       args,
@@ -352,6 +344,7 @@ export function buildReviewCommand(
     stdinPrompt: fallbackPrompt,
     sandbox,
     degradedReviewMode: true,
+    degradationReason,
     usesOutputLastMessage,
   };
 }

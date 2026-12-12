@@ -159,16 +159,15 @@ describe("buildReviewCommand", () => {
     expect(cmd.stdinPrompt).toContain("Check races");
   });
 
-  it("uses native codex exec review with prompt only (no --uncommitted) when only prompt is given", () => {
-    const cmd = buildReviewCommand(
-      { prompt: "Review auth module for race conditions" },
-      MODERN_CAPS,
-    );
-    expect(cmd.degradedReviewMode).toBe(false);
-    expect(cmd.args.slice(0, 2)).toEqual(["exec", "review"]);
-    expect(cmd.args).not.toContain("--uncommitted");
-    expect(cmd.args.at(-1)).toBe("-");
-    expect(cmd.stdinPrompt).toBe("Review auth module for race conditions");
+  it("treats prompt alone as additional focus on uncommitted changes", () => {
+    const cmd = buildReviewCommand({ prompt: "Check races" }, MODERN_CAPS);
+    expect(cmd.degradedReviewMode).toBe(true);
+    expect(cmd.degradationReason).toBe("TARGET_WITH_CUSTOM_PROMPT");
+    expect(cmd.args.slice(0, 3)).toEqual(["exec", "-s", "read-only"]);
+    expect(cmd.stdinPrompt).toContain("all uncommitted changes");
+    expect(cmd.stdinPrompt).toContain("Additional focus instructions: Check races");
+    expect(() => buildReviewCommand({ uncommitted: false, prompt: "focus" }, MODERN_CAPS))
+      .toThrow(expect.objectContaining({ code: "INVALID_ARGS" }));
   });
 
   it("rejects explicit uncommitted: false when no other review target or prompt is given", () => {
@@ -228,4 +227,30 @@ describe("buildReviewCommand", () => {
       expect((err as CodexMcpError).code).toBe("INVALID_ARGS");
     }
   });
+});
+
+it("uses subcommand flags independently of exec and preserves sandbox enforcement", () => {
+  const caps = { ...MODERN_CAPS, subcommands: {
+    resume: LEGACY_CAPS, fork: LEGACY_CAPS, review: LEGACY_CAPS,
+  } };
+  for (const cmd of [
+    buildDiscussCommand({ prompt: "hi", forkFromSessionId: "s", skipGitRepoCheck: true }, caps, "out"),
+    buildExecCommand({ prompt: "hi", sessionId: "s", sandbox: "read-only" }, caps, "out"),
+    buildReviewCommand({}, caps, "out"),
+  ]) {
+    expect(cmd.args).toContain("--experimental-json");
+    expect(cmd.args).not.toContain("--json");
+    expect(cmd.args).not.toContain("--skip-git-repo-check");
+    expect(cmd.usesOutputLastMessage).toBe(false);
+  }
+  expect(() => buildExecCommand({ prompt: "hi", sessionId: "s", sandbox: "read-only", images: ["a"] }, caps))
+    .toThrow(CodexMcpError);
+  const restricted = { ...MODERN_CAPS, hasConfigOverride: false };
+  const limited = { ...MODERN_CAPS, subcommands: { review: restricted, fork: restricted, resume: restricted } };
+  expect(() => buildDiscussCommand({ prompt: "hi", forkFromSessionId: "s" }, limited)).toThrow(CodexMcpError);
+  expect(() => buildDiscussCommand({ prompt: "hi", sessionId: "s" }, limited)).toThrow(CodexMcpError);
+  expect(buildReviewCommand({}, limited, "out")).toMatchObject({
+    degradationReason: "NO_CONFIG_OVERRIDE", usesOutputLastMessage: true,
+  });
+  expect(buildReviewCommand({}, LEGACY_CAPS).degradationReason).toBe("NO_NATIVE_REVIEW");
 });

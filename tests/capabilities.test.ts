@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -176,7 +176,76 @@ describe("resolveCodexBin", () => {
     expect(resolveCodexBin("/custom/bin/codex", "/nonexistent")).toBe("/custom/bin/codex");
   });
 
-  it("falls back to 'codex' when auto finds no daemon releases", () => {
-    expect(resolveCodexBin("auto", "/nonexistent-codex-home")).toBe("codex");
+  it("pins the first executable on PATH and keeps the bare fallback if missing", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-path-"));
+    try {
+      vi.stubEnv("PATH", dir);
+      expect(resolveCodexBin("auto", dir)).toBe("codex");
+      const bin = path.join(dir, process.platform === "win32" ? "codex.EXE" : "codex");
+      fs.writeFileSync(bin, "", { mode: 0o755 });
+      expect(resolveCodexBin("codex", dir)).toBe(bin);
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
+});
+
+it("shares probes, retries failed help, and invalidates all commands on upgrade", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "probe-"));
+  const bin = path.join(dir, "cli");
+  const calls: string[] = [];
+  let fail = true;
+  const runner = async (_: string, args: string[]) => {
+    calls.push(args.join(" "));
+    if (args.length === 3 && fail) throw new Error("failed");
+    return { stdout: args.length === 3 ? "-c\n-i\n-o\n--experimental-json" : MODERN_HELP, stderr: "" };
+  };
+  const probe = (command?: "resume" | "fork" | "review") => probeCodexCapabilities(bin, runner, command);
+  try {
+    fs.writeFileSync(bin, "");
+    const base = probe();
+    expect(probe()).toBe(base);
+    await base;
+    expect(calls).toEqual(["--version", "exec --help"]);
+    const first = probe("resume");
+    expect(probe("resume")).toBe(first);
+    await expect(first).rejects.toMatchObject({ code: "CODEX_EXEC_FAILED" });
+    fail = false;
+    for (const name of ["resume", "fork", "review"] as const) {
+      const result = await probe(name);
+      expect(result.subcommands?.[name]).toMatchObject({
+        hasConfigOverride: true, hasImageFlag: true, hasOutputLastMessage: true,
+        hasSkipGitRepoCheck: false, jsonFlag: "--experimental-json",
+      });
+      expect(await probe(name)).toBe(result);
+    }
+    expect(calls.slice(2)).toEqual(["exec resume --help", "exec resume --help", "exec fork --help", "exec review --help"]);
+    fs.appendFileSync(bin, "upgrade");
+    await probe("review");
+    expect(calls.slice(6)).toEqual(["--version", "exec --help", "exec review --help"]);
+    fs.utimesSync(bin, 1, 1);
+    expect(probe()).not.toBe(base);
+    await probe();
+    expect(calls).toHaveLength(11);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("honors long-only flags and retries a failed base probe", async () => {
+  const { buildExecCommand } = await import("../src/codex/command-builder.js");
+  let fail = true;
+  const runner = async (_: string, args: string[]) => {
+    if (fail) throw new Error("unavailable");
+    return { stdout: args.length === 3 ? "--config\n--image\n--output-last-message" : MODERN_HELP, stderr: "" };
+  };
+  const probe = () => probeCodexCapabilities("long-only", runner, "resume");
+  await expect(probe()).rejects.toMatchObject({ code: "CODEX_EXEC_FAILED" });
+  fail = false;
+  const cmd = buildExecCommand({
+    prompt: "hi", sessionId: "s", sandbox: "read-only", images: ["photo"], model: "test",
+  }, await probe(), "out");
+  expect(cmd.args).toEqual(["exec", "resume", "--config", 'sandbox_mode="read-only"',
+    "--image", "photo", "--output-last-message", "out", "s", "-"]);
 });

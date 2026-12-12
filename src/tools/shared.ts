@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { REASONING_EFFORT_PATTERN, type ServerConfig } from "../config.js";
 import type { Logger } from "../utils/logger.js";
-import type { CodexCapabilities } from "../codex/capabilities.js";
+import type { CodexCapabilities, Subcommand } from "../codex/capabilities.js";
 import type { RunCodexOptions, RunCodexResult } from "../codex/runner.js";
 import type { JobManager, JobResult, JobSnapshot, JobSpec } from "../codex/job-manager.js";
 import type { BuiltCodexCommand } from "../codex/command-builder.js";
@@ -15,7 +15,7 @@ export interface ToolRuntimeDeps {
   jobs: JobManager;
   config: ServerConfig;
   logger: Logger;
-  probeCapabilities: (codexBin: string) => Promise<CodexCapabilities>;
+  probeCapabilities: (codexBin: string, command?: Subcommand) => Promise<CodexCapabilities>;
   runCommand: (opts: RunCodexOptions) => Promise<RunCodexResult>;
 }
 
@@ -134,10 +134,11 @@ export async function runCommand(
   cwd: string,
   args: { timeoutSec?: number; includeReasoning?: boolean },
   build: (caps: CodexCapabilities, outputFile?: string) => BuiltCodexCommand,
+  command?: Subcommand,
 ): Promise<JobResult> {
-  const caps = await deps.probeCapabilities(deps.config.codexBin);
+  const caps = await deps.probeCapabilities(deps.config.codexBin, command);
   context.signal.throwIfAborted();
-  const outputFile = caps.hasOutputLastMessage ? makeTempOutputFile() : undefined;
+  const outputFile = makeTempOutputFile();
   const cmd = build(caps, outputFile);
   const includeReasoning = args.includeReasoning ?? false;
   const runResult = await deps.runCommand({

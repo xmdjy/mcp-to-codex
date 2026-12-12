@@ -6,7 +6,7 @@ import { Writable } from "node:stream";
 import { loadConfig } from "../src/config.js";
 import { CodexMcpError } from "../src/codex/errors.js";
 import { createLogger } from "../src/utils/logger.js";
-import { validateWorkingDirectory } from "../src/utils/path-guard.js";
+import { validateAllowedPath, validateWorkingDirectory } from "../src/utils/path-guard.js";
 
 describe("loadConfig", () => {
   it("returns sensible defaults when env is empty", () => {
@@ -104,7 +104,7 @@ describe("validateWorkingDirectory", () => {
   it("resolves an existing directory", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-codex-cwd-"));
     try {
-      expect(validateWorkingDirectory(dir)).toBe(path.resolve(dir));
+      expect(validateWorkingDirectory(dir)).toBe(fs.realpathSync(dir));
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -131,4 +131,37 @@ describe("validateWorkingDirectory", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+it("validates each configured root and denies sibling prefixes and symlink escapes", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "roots-"));
+  const root = path.join(tmp, "work");
+  const sibling = root + "2";
+  const file = path.join(root, "image");
+  try {
+    fs.mkdirSync(root);
+    fs.mkdirSync(sibling);
+    fs.writeFileSync(file, "");
+    const config = (...entries: string[]) =>
+      loadConfig({ CODEX_MCP_ALLOWED_ROOTS: entries.join(path.delimiter) });
+    for (const invalid of ["", " ", file, file + ".missing"]) {
+      expect(() => config(invalid)).toThrow(/CODEX_MCP_ALLOWED_ROOTS/);
+      expect(() => config(root, invalid)).toThrow(/CODEX_MCP_ALLOWED_ROOTS/);
+    }
+    const roots = config(root).allowedRoots;
+    expect(validateWorkingDirectory(root, roots)).toBe(fs.realpathSync(root));
+    expect(validateAllowedPath(file, roots, "file")).toBe(fs.realpathSync(file));
+    expect(validateWorkingDirectory(sibling, config(root, sibling).allowedRoots)).toBe(fs.realpathSync(sibling));
+    expect(() => validateAllowedPath(root, roots, "file")).toThrow(CodexMcpError);
+    expect(() => validateAllowedPath(file, roots, "directory")).toThrow(CodexMcpError);
+    const link = path.join(root, "link");
+    fs.symlinkSync(sibling, link, "junction");
+    fs.writeFileSync(path.join(sibling, "outside"), "");
+    const denied = expect.objectContaining({ code: "POLICY_DENIED" });
+    expect(() => validateWorkingDirectory(sibling, roots)).toThrow(denied);
+    expect(() => validateAllowedPath(link, roots)).toThrow(denied);
+    expect(() => validateAllowedPath(path.join(link, "outside"), roots, "file")).toThrow(denied);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

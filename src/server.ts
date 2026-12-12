@@ -39,7 +39,7 @@ export function createMcpCodexServer(
     jobs: overrides.jobs ?? new JobManager(config),
     config,
     logger,
-    probeCapabilities: overrides.probeCapabilities ?? probeCodexCapabilities,
+    probeCapabilities: overrides.probeCapabilities ?? ((bin, command) => probeCodexCapabilities(bin, undefined, command)),
     runCommand: overrides.runCommand ?? runCodexCommand,
   };
 

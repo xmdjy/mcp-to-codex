@@ -62,7 +62,7 @@ export function registerDiscussTool(server: McpServer, deps: ToolRuntimeDeps): v
     },
     async (args, extra) => {
       try {
-        const cwd = args.cwd === undefined ? undefined : validateWorkingDirectory(args.cwd);
+        const cwd = args.cwd === undefined ? undefined : validateWorkingDirectory(args.cwd, deps.config.allowedRoots);
         return await submitJob(deps, extra as ProgressContext, args.waitSec, {
           tool: "codex_discuss",
           cwd,
@@ -71,6 +71,7 @@ export function registerDiscussTool(server: McpServer, deps: ToolRuntimeDeps): v
           async run(context) {
             const directory = cwd ?? fs.mkdtempSync(path.join(os.tmpdir(), "mcp-codex-discuss-"));
             try {
+              if (!cwd) validateWorkingDirectory(directory, deps.config.allowedRoots);
               return await runCommand(deps, context, directory, args, (caps, outputFile) =>
                 buildDiscussCommand(
                   {
@@ -85,6 +86,7 @@ export function registerDiscussTool(server: McpServer, deps: ToolRuntimeDeps): v
                   caps,
                   outputFile,
                 ),
+                args.forkFromSessionId !== undefined ? "fork" : args.sessionId !== undefined ? "resume" : undefined,
               );
             } finally {
               if (!cwd) fs.rmSync(directory, { recursive: true, force: true });

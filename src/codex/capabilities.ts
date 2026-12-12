@@ -4,18 +4,28 @@ import path from "node:path";
 import { spawn } from "cross-spawn";
 import { CodexMcpError } from "./errors.js";
 
-export interface CodexCapabilities {
-  version: string | null;
+export type Subcommand = "resume" | "fork" | "review";
+
+export interface SubcommandCapabilities {
   jsonFlag: "--json" | "--experimental-json" | null;
   hasOutputLastMessage: boolean;
   hasSkipGitRepoCheck: boolean;
+  hasImageFlag: boolean;
+  hasConfigOverride: boolean;
+  modelFlag?: "-m" | "--model" | null;
+  configFlag?: "-c" | "--config";
+  outputFlag?: "-o" | "--output-last-message";
+  imageFlag?: "-i" | "--image";
+}
+
+export interface CodexCapabilities extends SubcommandCapabilities {
+  version: string | null;
   hasWorktree: boolean;
   hasAddDir: boolean;
-  hasImageFlag: boolean;
   hasResume: boolean;
   hasFork: boolean;
   hasReview: boolean;
-  hasConfigOverride: boolean;
+  subcommands?: Partial<Record<Subcommand, SubcommandCapabilities>>;
 }
 
 export type HelpCommandRunner = (
@@ -23,7 +33,8 @@ export type HelpCommandRunner = (
   args: string[],
 ) => Promise<{ stdout: string; stderr: string }>;
 
-const cache = new Map<string, CodexCapabilities>();
+type Probes = Map<Subcommand | "exec", Promise<CodexCapabilities>>;
+const cache = new Map<string, { fingerprint: string; probes: Probes }>();
 
 export function clearCapabilitiesCache(): void {
   cache.clear();
@@ -73,12 +84,26 @@ export function resolveCodexBin(
     }
     if (candidates.length > 0) {
       candidates.sort((a, b) => compareSemverDesc(a.ver, b.ver));
-      return candidates[0].binPath;
+      return path.resolve(candidates[0].binPath);
     }
   } catch {
     // releasesDir does not exist or is unreadable; fall back to PATH "codex"
   }
 
+  const extensions = process.platform === "win32"
+    ? (process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";")
+    : [""];
+  for (const dir of process.env.PATH?.split(path.delimiter) ?? []) {
+    for (const extension of extensions) {
+      const candidate = path.resolve(dir.replace(/^"|"$/g, ""), "codex" + extension);
+      try {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        if (fs.statSync(candidate).isFile()) return candidate;
+      } catch {
+        // Continue searching PATH.
+      }
+    }
+  }
   return "codex";
 }
 
@@ -117,29 +142,41 @@ function hasSubcommand(helpOutput: string, name: string): boolean {
   return pattern.test(section);
 }
 
+function optionFlags(help: string): Set<string> {
+  const flags = new Set<string>();
+  for (const line of help.split(/\r?\n/)) {
+    const options = line.trimStart().match(/^(-{1,2}[\w-]+)(?:,\s*(-{1,2}[\w-]+))?/);
+    if (options) {
+      flags.add(options[1]);
+      if (options[2]) flags.add(options[2]);
+    }
+  }
+  return flags;
+}
+
+function commonFlags(flags: Set<string>): SubcommandCapabilities {
+  return {
+    jsonFlag: flags.has("--json") ? "--json" : flags.has("--experimental-json") ? "--experimental-json" : null,
+    hasOutputLastMessage: flags.has("-o") || flags.has("--output-last-message"),
+    hasSkipGitRepoCheck: flags.has("--skip-git-repo-check"),
+    hasImageFlag: flags.has("-i") || flags.has("--image"),
+    hasConfigOverride: flags.has("-c") || flags.has("--config"),
+  };
+}
+
 export function parseExecHelpCapabilities(
   helpOutput: string,
   version: string | null,
 ): CodexCapabilities {
-  let jsonFlag: "--json" | "--experimental-json" | null = null;
-  if (/(?:^|\s)--json(?:\s|,|$)/m.test(helpOutput)) {
-    jsonFlag = "--json";
-  } else if (/(?:^|\s)--experimental-json(?:\s|,|$)/m.test(helpOutput)) {
-    jsonFlag = "--experimental-json";
-  }
-
+  const flags = optionFlags(helpOutput);
   return {
     version,
-    jsonFlag,
-    hasOutputLastMessage: /--output-last-message\b/.test(helpOutput),
-    hasSkipGitRepoCheck: /--skip-git-repo-check\b/.test(helpOutput),
-    hasWorktree: /--worktree\b/.test(helpOutput),
-    hasAddDir: /--add-dir\b/.test(helpOutput),
-    hasImageFlag: /--image\b/.test(helpOutput),
+    ...commonFlags(flags),
+    hasWorktree: flags.has("--worktree"),
+    hasAddDir: flags.has("--add-dir"),
     hasResume: hasSubcommand(helpOutput, "resume"),
     hasFork: hasSubcommand(helpOutput, "fork"),
     hasReview: hasSubcommand(helpOutput, "review"),
-    hasConfigOverride: /--config\b/.test(helpOutput),
   };
 }
 
@@ -191,14 +228,55 @@ const defaultHelpRunner: HelpCommandRunner = (bin, args) =>
     });
   });
 
-export async function probeCodexCapabilities(
+export function probeCodexCapabilities(
   codexBin: string,
   runner: HelpCommandRunner = defaultHelpRunner,
+  subcommand?: Subcommand,
 ): Promise<CodexCapabilities> {
-  const cached = cache.get(codexBin);
-  if (cached) return cached;
+  const stat = fs.statSync(codexBin, { throwIfNoEntry: false });
+  const fingerprint = stat ? String(stat.mtimeMs) + ":" + stat.size : "unknown";
+  let entry = cache.get(codexBin);
+  if (entry?.fingerprint !== fingerprint) {
+    entry = { fingerprint, probes: new Map() };
+    cache.set(codexBin, entry);
+  }
+  const { probes } = entry;
+  function probe(key: Subcommand | "exec"): Promise<CodexCapabilities> {
+    const cached = probes.get(key);
+    if (cached) return cached;
+    const pending = runProbe(codexBin, runner, key === "exec" ? undefined : key,
+      key === "exec" ? undefined : probe("exec"));
+    probes.set(key, pending);
+    pending.catch(() => probes.delete(key));
+    return pending;
+  }
+  return probe(subcommand ?? "exec");
+}
 
+async function runProbe(
+  codexBin: string,
+  runner: HelpCommandRunner,
+  command?: Subcommand,
+  base?: Promise<CodexCapabilities>,
+): Promise<CodexCapabilities> {
+  const caps = await base;
   try {
+    if (command && caps) {
+      const supported = { resume: caps.hasResume, fork: caps.hasFork, review: caps.hasReview };
+      if (!supported[command]) return caps;
+      const { stdout, stderr } = await runner(codexBin, ["exec", command, "--help"]);
+      const help = stdout + "\n" + stderr;
+      const flags = optionFlags(help);
+      const options: SubcommandCapabilities = {
+        ...commonFlags(flags),
+        modelFlag: flags.has("-m") ? "-m" : flags.has("--model") ? "--model" : null,
+        configFlag: flags.has("-c") ? "-c" : "--config",
+        outputFlag: flags.has("-o") ? "-o" : "--output-last-message",
+        imageFlag: flags.has("-i") ? "-i" : "--image",
+      };
+      return { ...caps, subcommands: { [command]: options } };
+    }
+
     const [verRes, helpRes] = await Promise.all([
       runner(codexBin, ["--version"]).catch((err: NodeJS.ErrnoException) => {
         if (err?.code === "ENOENT") throw err;
@@ -208,12 +286,10 @@ export async function probeCodexCapabilities(
     ]);
 
     const version = parseCodexVersion(`${verRes.stdout}\n${verRes.stderr}`);
-    const capabilities = parseExecHelpCapabilities(
+    return parseExecHelpCapabilities(
       `${helpRes.stdout}\n${helpRes.stderr}`,
       version,
     );
-    cache.set(codexBin, capabilities);
-    return capabilities;
   } catch (err) {
     const errno = err as NodeJS.ErrnoException;
     if (errno?.code === "ENOENT") {

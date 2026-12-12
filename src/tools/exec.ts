@@ -1,8 +1,9 @@
+import path from "node:path";
 import { CodexMcpError } from "../codex/errors.js";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { buildExecCommand } from "../codex/command-builder.js";
-import { validateWorkingDirectory } from "../utils/path-guard.js";
+import { validateAllowedPath, validateWorkingDirectory } from "../utils/path-guard.js";
 import {
   submitJob,
   runCommand,
@@ -72,7 +73,11 @@ export function registerExecTool(server: McpServer, deps: ToolRuntimeDeps): void
         if (args.sandbox === "danger-full-access" && !deps.config.allowDangerFullAccess) {
           throw new CodexMcpError("POLICY_DENIED", "danger-full-access is disabled by server policy.");
         }
-        const cwd = validateWorkingDirectory(args.cwd);
+        const cwd = validateWorkingDirectory(args.cwd, deps.config.allowedRoots);
+        const addDirs = args.addDirs?.map(dir =>
+          validateAllowedPath(path.resolve(cwd, dir), deps.config.allowedRoots, "directory"));
+        const images = args.images?.map(file =>
+          validateAllowedPath(path.resolve(cwd, file), deps.config.allowedRoots, "file"));
         return await submitJob(deps, extra as ProgressContext, args.waitSec, {
           tool: "codex_exec",
           cwd,
@@ -86,14 +91,15 @@ export function registerExecTool(server: McpServer, deps: ToolRuntimeDeps): void
                 sandbox: args.sandbox ?? "read-only",
                 sessionId: args.sessionId,
                 worktree: args.worktree,
-                addDirs: args.addDirs,
-                images: args.images,
+                addDirs,
+                images,
                 model: args.model ?? deps.config.defaultModel,
                 reasoningEffort: args.reasoningEffort ?? deps.config.defaultReasoningEffort,
               },
               caps,
               outputFile,
             ),
+            args.sessionId !== undefined ? "resume" : undefined,
           ),
         });
       } catch (err) {

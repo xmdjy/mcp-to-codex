@@ -1,3 +1,4 @@
+import path from "node:path";
 import { describe, it, expect } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
@@ -340,4 +341,34 @@ it("does not abort after handoff until the server closes", async () => {
   await server.close();
   expect(signal.aborted).toBe(true);
   expect(server.jobs.status(jobId).state).toBe("cancelled");
+});
+
+it("checks all tools before launch and resolves attachments relative to the job cwd", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "policy-"));
+  const calls: string[][] = [];
+  const { client } = await setupClientAndServer(async opts => {
+    calls.push(opts.args);
+    return success;
+  }, loadConfig({ CODEX_MCP_ALLOWED_ROOTS: cwd }));
+  try {
+    const outside = path.dirname(cwd);
+    const image = path.join(cwd, "image.png");
+    fs.writeFileSync(image, "");
+    for (const name of ["codex_discuss", "codex_review", "codex_exec"]) {
+      const result = await client.callTool({ name, arguments: { cwd: outside, prompt: "hi" } });
+      expect(result.structuredContent).toMatchObject({ error: { code: "POLICY_DENIED" } });
+    }
+    for (const extra of [{ addDirs: [".."] }, { images: [process.execPath] }]) {
+      const result = await client.callTool({ name: "codex_exec", arguments: { cwd, prompt: "hi", ...extra } });
+      expect(result.structuredContent).toMatchObject({ error: { code: "POLICY_DENIED" } });
+    }
+    expect(calls).toHaveLength(0);
+    await client.callTool({ name: "codex_exec", arguments: {
+      cwd, prompt: "hi", addDirs: ["."], images: ["image.png"],
+    } });
+    expect(calls[0]).toEqual(expect.arrayContaining([fs.realpathSync(cwd), fs.realpathSync(image)]));
+  } finally {
+    await client.close();
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
 });

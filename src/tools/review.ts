@@ -54,7 +54,7 @@ export function registerReviewTool(server: McpServer, deps: ToolRuntimeDeps): vo
     },
     async (args, extra) => {
       try {
-        const cwd = validateWorkingDirectory(args.cwd);
+        const cwd = validateWorkingDirectory(args.cwd, deps.config.allowedRoots);
         return await submitJob(deps, extra as ProgressContext, args.waitSec, {
           tool: "codex_review",
           cwd,
@@ -73,6 +73,7 @@ export function registerReviewTool(server: McpServer, deps: ToolRuntimeDeps): vo
               caps,
               outputFile,
             ),
+            args.prompt?.trim() ? undefined : "review",
           ),
         });
       } catch (err) {
