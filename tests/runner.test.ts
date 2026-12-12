@@ -1,11 +1,16 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import * as crossSpawn from "cross-spawn";
+import { ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Writable } from "node:stream";
-import { runCodexCommand } from "../src/codex/runner.js";
+import { PassThrough, Writable } from "node:stream";
+import { MAX_PROMPT_BYTES, MAX_REPLY_BYTES, MAX_STDERR_BYTES } from "../src/config.js";
+import { runCodexCommand, type RunCodexOptions } from "../src/codex/runner.js";
 import { createLogger } from "../src/utils/logger.js";
 import { CodexMcpError } from "../src/codex/errors.js";
+
+vi.mock("cross-spawn", { spy: true });
 
 const silentLogger = createLogger(
   "error",
@@ -192,5 +197,118 @@ describe("runCodexCommand", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("execution limits and result precedence", () => {
+  async function run(body: string, options: Partial<RunCodexOptions> = {}) {
+    const { dir, script } = makeMockScript(body);
+    const file = path.join(dir, "reply");
+    try {
+      return await runCodexCommand({
+        codexBin: process.execPath, args: [script, file], cwd: dir,
+        outputLastMessageFile: file, timeoutSec: 5, heartbeatMs: 5000,
+        logger: silentLogger, ...options,
+      });
+    } finally {
+      const leftover = fs.existsSync(file);
+      fs.rmSync(dir, { recursive: true, force: true });
+      expect(leftover).toBe(false);
+    }
+  }
+
+  const oversizedFile = `
+    import fs from "node:fs";
+    fs.writeFileSync(process.argv[2], "界".repeat(${Math.ceil(MAX_REPLY_BYTES / 3)}));
+  `;
+  const failed = 'console.log(JSON.stringify({ type: "turn.failed", message: "quota" }));';
+
+  it("rejects oversized UTF-8 prompts before spawning", async () => {
+    await expect(run("", {
+      codexBin: "/nonexistent/codex", stdinPrompt: "界".repeat(Math.ceil(MAX_PROMPT_BYTES / 3)),
+    })).rejects.toMatchObject({ code: "OUTPUT_LIMIT_EXCEEDED" });
+  });
+
+  it("prefers the file over JSONL and passes through reasoning opt-in", async () => {
+    const body = `
+      import fs from "node:fs";
+      fs.writeFileSync(process.argv[2], "final");
+      console.log(JSON.stringify({ msg: { type: "agent_message", text: "partial" } }));
+      console.log(JSON.stringify({ msg: { type: "agent_reasoning", text: "step" } }));
+    `;
+    await expect(run(body)).resolves.toMatchObject({ reply: "final", reasoning: [] });
+    await expect(run(body, { includeReasoning: true })).resolves.toMatchObject({
+      reply: "final", reasoning: ["step"],
+    });
+  });
+
+  it("treats turn.failed as fatal even with exit 0 and an oversized file", async () => {
+    await expect(run(oversizedFile + failed)).rejects.toMatchObject({
+      code: "CODEX_EXEC_FAILED", message: expect.stringContaining("quota"),
+    });
+  });
+
+  it("prioritizes cancellation over failure and file size", async () => {
+    const controller = new AbortController();
+    await expect(run(oversizedFile + failed + "setTimeout(() => {}, 10000);", {
+      signal: controller.signal, onProgress: () => controller.abort(),
+    })).rejects.toMatchObject({ code: "CANCELLED" });
+  });
+
+  it.each([oversizedFile, `console.log("x".repeat(${MAX_REPLY_BYTES + 1}));`])(
+    "prioritizes output limits over nonzero exit", async (body) => {
+      await expect(run(body + "process.exitCode = 1;")).rejects.toMatchObject({
+        code: "OUTPUT_LIMIT_EXCEEDED",
+      });
+    },
+  );
+
+  it.skipIf(process.platform === "win32")("signals the detached group on cancellation", async () => {
+    const controller = new AbortController();
+    const kill = vi.spyOn(process, "kill");
+    try {
+      const result = run(`
+        console.log(JSON.stringify({ type: "thread.started", thread_id: String(process.pid) }));
+        setTimeout(() => {}, 5000);
+      `, { signal: controller.signal, onProgress: () => controller.abort() });
+      const err = await result.catch((error: CodexMcpError) => error);
+      expect(err).toMatchObject({ code: "CANCELLED" });
+      expect(kill).toHaveBeenCalledWith(-Number((err as CodexMcpError).details?.sessionId), "SIGTERM");
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
+  it("waits for Windows taskkill before falling back to child.kill", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const controller = new AbortController();
+    const child = Object.assign(new ChildProcess(), {
+      pid: 123, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      kill: vi.fn(() => { child.emit("close", null); return true; }),
+    });
+    const killer = new ChildProcess();
+    const spawn = vi.mocked(crossSpawn.spawn).mockReturnValueOnce(child).mockReturnValueOnce(killer);
+    try {
+      Object.defineProperty(process, "platform", { value: "win32" });
+      const result = run("", { signal: controller.signal });
+      controller.abort();
+      expect(spawn).toHaveBeenLastCalledWith("taskkill", ["/pid", "123", "/T", "/F"], expect.anything());
+      expect(child.kill).not.toHaveBeenCalled();
+      killer.emit("close", 1);
+      await expect(result).rejects.toMatchObject({ code: "CANCELLED" });
+      expect(child.kill).toHaveBeenCalledOnce();
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      spawn.mockRestore();
+    }
+  });
+
+  it("bounds stderr without cutting UTF-8 characters", async () => {
+    await expect(run(`
+      process.stderr.write("界".repeat(${MAX_STDERR_BYTES}));
+      process.exitCode = 1;
+    `)).rejects.toMatchObject({
+      message: expect.stringMatching(new RegExp("界{" + Math.floor(MAX_STDERR_BYTES / 3) + "}$")),
+    });
   });
 });

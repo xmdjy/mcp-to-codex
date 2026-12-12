@@ -1,9 +1,73 @@
 import { describe, it, expect } from "vitest";
 import { CodexJsonlParser } from "../src/codex/jsonl-parser.js";
 
+import {
+  MAX_DIAGNOSTIC_BYTES, MAX_JSONL_LINE_BYTES, MAX_REASONING_BYTES, MAX_REPLY_BYTES,
+} from "../src/config.js";
+
+function item(type: string, text: string): string {
+  return JSON.stringify({ type: "item.completed", item: { type, text } }) + "\n";
+}
+
 describe("CodexJsonlParser", () => {
-  it("parses modern 0.174.0 JSONL events while ignoring WARNING lines", () => {
+  it("discards reasoning by default across event formats", () => {
     const parser = new CodexJsonlParser();
+    parser.push(item("reasoning", "private"));
+    parser.push('{"msg":{"type":"agent_reasoning","text":"private"}}\n');
+    parser.push('{"type":"response.completed","response":{"output":[{"type":"reasoning","text":"private"}]}}\n');
+    expect(parser.getResult()).toMatchObject({ reasoning: [], reply: "", turnFailed: false });
+  });
+
+  it("bounds reasoning including the marker without splitting UTF-8", () => {
+    const parser = new CodexJsonlParser({ includeReasoning: true });
+    parser.push(item("reasoning", "a".repeat(MAX_REASONING_BYTES)));
+    expect(parser.getResult().reasoning[0]).toHaveLength(MAX_REASONING_BYTES);
+    parser.push(item("reasoning", "界".repeat(100)));
+    parser.push(item("reasoning", "ignored"));
+    const result = parser.getResult();
+    const text = result.reasoning.join("\n");
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(MAX_REASONING_BYTES);
+    expect(text.endsWith("[truncated]")).toBe(true);
+    expect(result.outputLimitExceeded).toBeNull();
+  });
+
+  it("drops oversized partial lines and resumes at the next newline", () => {
+    const parser = new CodexJsonlParser();
+    parser.push(" ".repeat(MAX_JSONL_LINE_BYTES));
+    expect(parser.getResult().outputLimitExceeded).toBeNull();
+    parser.push("界");
+    expect(parser.getResult().outputLimitExceeded).toBeTruthy();
+    parser.push('ignored\n{"type":"turn.failed"}');
+    parser.flush();
+    expect(parser.getResult()).toMatchObject({ turnFailed: true, rawNonJsonLines: [] });
+  });
+
+  it("counts UTF-8 bytes and separators across replies", () => {
+    const parser = new CodexJsonlParser();
+    parser.push(item("agent_message", "a".repeat(MAX_REPLY_BYTES - 5)));
+    parser.push(item("agent_message", "界"));
+    expect(parser.getResult().outputLimitExceeded).toBeNull();
+    parser.push(item("agent_message", "x"));
+    expect(parser.getResult().outputLimitExceeded).toBeTruthy();
+    expect(Buffer.byteLength(parser.getResult().reply)).toBeLessThanOrEqual(MAX_REPLY_BYTES);
+  });
+
+  it("separates the plain reply budget from bounded diagnostics", () => {
+    const parser = new CodexJsonlParser();
+    parser.push("界".repeat(Math.floor(MAX_REPLY_BYTES / 3)) + "\n");
+    expect(Buffer.byteLength(parser.getResult().reply)).toBeGreaterThan(MAX_DIAGNOSTIC_BYTES);
+    parser.push("xx\n");
+    expect(parser.getResult().outputLimitExceeded).toBeTruthy();
+    parser.push(JSON.stringify({ type: "error", message: "界".repeat(MAX_DIAGNOSTIC_BYTES) }) + "\n");
+    const { errors, rawNonJsonLines } = parser.getResult();
+    for (const lines of [errors, rawNonJsonLines]) {
+      expect(Buffer.byteLength(lines.join("\n"))).toBeLessThanOrEqual(MAX_DIAGNOSTIC_BYTES);
+      expect(lines.join("")).not.toContain("�");
+    }
+  });
+
+  it("parses modern 0.174.0 JSONL events while ignoring WARNING lines", () => {
+    const parser = new CodexJsonlParser({ includeReasoning: true });
     const lines = [
       "WARNING: proceeding, even though we could not create PATH aliases",
       JSON.stringify({ type: "thread.started", thread_id: "019c-abc" }),
@@ -30,7 +94,7 @@ describe("CodexJsonlParser", () => {
   });
 
   it("handles legacy msg.type schema and session_id", () => {
-    const parser = new CodexJsonlParser();
+    const parser = new CodexJsonlParser({ includeReasoning: true });
     const lines = [
       JSON.stringify({ session_id: "legacy-1", msg: { type: "agent_reasoning", text: "Step 1" } }),
       JSON.stringify({ msg: { type: "agent_message", message: "Legacy reply" } }),
@@ -95,6 +159,7 @@ describe("CodexJsonlParser", () => {
     const res = parser.getResult();
     expect(res.sessionId).toBe("main-thread-1");
     expect(res.reply).toBe("From response.completed");
+    expect(res.turnFailed).toBe(true);
     expect(res.errors).toEqual(["Quota exceeded"]);
   });
 });

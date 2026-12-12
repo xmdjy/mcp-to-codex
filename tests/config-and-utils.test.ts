@@ -15,7 +15,11 @@ describe("loadConfig", () => {
       codexBin: "codex",
       defaultModel: undefined,
       defaultReasoningEffort: undefined,
-      defaultTimeoutSec: 300,
+      defaultTimeoutSec: 900,
+      allowDangerFullAccess: false,
+      maxConcurrentJobs: 4,
+      defaultWaitSec: 120,
+      jobTtlMs: 1800000,
       heartbeatMs: 15000,
       logLevel: "info",
     });
@@ -27,6 +31,10 @@ describe("loadConfig", () => {
       CODEX_MCP_DEFAULT_MODEL: "gpt-5-codex",
       CODEX_MCP_DEFAULT_REASONING_EFFORT: "xhigh",
       CODEX_MCP_TIMEOUT_SEC: "600",
+      CODEX_MCP_ALLOW_DANGER_FULL_ACCESS: "true",
+      CODEX_MCP_MAX_CONCURRENT_JOBS: "32",
+      CODEX_MCP_DEFAULT_WAIT_SEC: "0",
+      CODEX_MCP_JOB_TTL_MS: "60000",
       CODEX_MCP_HEARTBEAT_MS: "5000",
       CODEX_MCP_LOG_LEVEL: "debug",
     });
@@ -35,9 +43,35 @@ describe("loadConfig", () => {
       defaultModel: "gpt-5-codex",
       defaultReasoningEffort: "xhigh",
       defaultTimeoutSec: 600,
+      allowDangerFullAccess: true,
+      maxConcurrentJobs: 32,
+      defaultWaitSec: 0,
+      jobTtlMs: 60000,
       heartbeatMs: 5000,
       logLevel: "debug",
     });
+  });
+
+  it.each([
+    ["CODEX_MCP_TIMEOUT_SEC", 10, 1800],
+    ["CODEX_MCP_MAX_CONCURRENT_JOBS", 1, 32],
+    ["CODEX_MCP_DEFAULT_WAIT_SEC", 0, 120],
+    ["CODEX_MCP_JOB_TTL_MS", 60000, 86400000],
+  ] as const)("strictly validates %s", (key, min, max) => {
+    for (const raw of ["", "120abc", "1.5", "1e2", " 10", String(min - 1), String(max + 1)]) {
+      expect(() => loadConfig({ [key]: raw })).toThrow(key);
+    }
+    for (const value of [min, max]) {
+      expect(() => loadConfig({ [key]: String(value) })).not.toThrow();
+    }
+  });
+
+  it("accepts only literal boolean values", () => {
+    const key = "CODEX_MCP_ALLOW_DANGER_FULL_ACCESS";
+    expect(loadConfig({ [key]: "false" }).allowDangerFullAccess).toBe(false);
+    for (const raw of ["", "1", "TRUE", "yes", "false "]) {
+      expect(() => loadConfig({ [key]: raw })).toThrow(key);
+    }
   });
 
   it("ignores unsafe reasoning effort values containing quotes or spaces", () => {

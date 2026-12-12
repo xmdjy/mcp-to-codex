@@ -1,14 +1,20 @@
 import { spawn } from "cross-spawn";
 import fs from "node:fs";
+import { StringDecoder } from "node:string_decoder";
+import {
+  EXIT_DRAIN_MS, KILL_GRACE_MS, MAX_DIAGNOSTIC_BYTES,
+  MAX_PROMPT_BYTES, MAX_REPLY_BYTES, MAX_STDERR_BYTES,
+} from "../config.js";
 import type { Logger } from "../utils/logger.js";
 import { CodexMcpError } from "./errors.js";
-import { CodexJsonlParser } from "./jsonl-parser.js";
+import { CodexJsonlParser, utf8Prefix } from "./jsonl-parser.js";
 
 export interface RunCodexOptions {
   codexBin: string;
   args: string[];
   cwd: string;
   stdinPrompt?: string;
+  includeReasoning?: boolean;
   outputLastMessageFile?: string;
   timeoutSec: number;
   heartbeatMs: number;
@@ -25,7 +31,6 @@ export interface RunCodexResult {
   durationMs: number;
 }
 
-const MAX_STDERR_CHARS = 4000;
 const activeRuns = new Set<Promise<unknown>>();
 
 export async function waitForActiveRuns(maxWaitMs = 4000): Promise<void> {
@@ -39,32 +44,62 @@ export async function waitForActiveRuns(maxWaitMs = 4000): Promise<void> {
   ]);
 }
 
-function readAndCleanupFile(filePath?: string): string | null {
+function readReplyFile(filePath?: string): string | null {
   if (!filePath) return null;
+  const tooLarge = () => new CodexMcpError(
+    "OUTPUT_LIMIT_EXCEEDED", `Output file exceeds ${MAX_REPLY_BYTES} bytes.`,
+  );
   try {
-    if (!fs.existsSync(filePath)) return null;
-    const text = fs.readFileSync(filePath, "utf8").trim();
-    return text || null;
-  } catch {
-    return null;
-  } finally {
+    const stat = fs.statSync(filePath);
+    if (stat.size > MAX_REPLY_BYTES) throw tooLarge();
+    if (!stat.isFile()) return null;
+
+    // Bound the read even if the file grows after stat.
+    const fd = fs.openSync(filePath, "r");
     try {
-      fs.rmSync(filePath, { force: true });
-    } catch {
-      // ignore cleanup errors
+      const data = Buffer.allocUnsafe(MAX_REPLY_BYTES + 1);
+      let size = 0;
+      while (size < data.length) {
+        const count = fs.readSync(fd, data, size, data.length - size, null);
+        if (!count) break;
+        size += count;
+      }
+      if (size > MAX_REPLY_BYTES) throw tooLarge();
+      const text = data.toString("utf8", 0, size);
+      if (Buffer.byteLength(text) > MAX_REPLY_BYTES) throw tooLarge();
+      return text.trim() || null;
+    } finally {
+      fs.closeSync(fd);
     }
+  } catch (err) {
+    if (err instanceof CodexMcpError) throw err;
+    return null;
   }
+}
+
+async function terminateWindowsTree(pid: number): Promise<void> {
+  await new Promise<void>((resolve) => {
+    const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    killer.once("error", () => resolve());
+    killer.once("close", () => resolve());
+  });
 }
 
 export async function runCodexCommand(
   options: RunCodexOptions,
 ): Promise<RunCodexResult> {
   const startedAt = Date.now();
-  const parser = new CodexJsonlParser();
+  const parser = new CodexJsonlParser({ includeReasoning: options.includeReasoning });
+  const stderrDecoder = new StringDecoder("utf8");
+  let stderrBytes = 0;
   let stderrBuf = "";
   let progressCounter = 0;
   let lastProgressAt = startedAt;
   let settled = false;
+  let windowsCleanup: Promise<void> | undefined;
   let terminatedReason: "TIMEOUT" | "CANCELLED" | null = null;
 
   const emitProgress = (message: string): void => {
@@ -80,43 +115,45 @@ export async function runCodexCommand(
 
   const runPromise = new Promise<RunCodexResult>((resolve, reject) => {
     if (options.signal?.aborted) {
-      readAndCleanupFile(options.outputLastMessageFile);
       reject(new CodexMcpError("CANCELLED", "Request was cancelled before execution started."));
+      return;
+    }
+
+    if (options.stdinPrompt && Buffer.byteLength(options.stdinPrompt) > MAX_PROMPT_BYTES) {
+      reject(new CodexMcpError("OUTPUT_LIMIT_EXCEEDED", `Prompt exceeds ${MAX_PROMPT_BYTES} bytes.`));
       return;
     }
 
     const child = spawn(options.codexBin, options.args, {
       cwd: options.cwd,
+      detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
       env: process.env,
       windowsHide: true,
     });
 
     let killGraceTimer: NodeJS.Timeout | undefined;
-    const killProcessTree = (signal: "SIGTERM" | "SIGKILL"): void => {
-      if (process.platform === "win32" && child.pid) {
-        const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
-          stdio: "ignore",
-          windowsHide: true,
-        });
-        killer.on("error", () => {
-          // fallback below
-        });
-      }
+    const signalGroup = (signal: "SIGTERM" | "SIGKILL"): void => {
+      if (!child.pid) return;
       try {
-        child.kill(signal);
+        process.kill(-child.pid, signal);
       } catch {
-        // ignore if already exited
+        // The group may have exited between signals.
       }
     };
 
     const stopChild = (reason: "TIMEOUT" | "CANCELLED"): void => {
-      if (terminatedReason) return;
+      if (terminatedReason || settled) return;
       terminatedReason = reason;
-      killProcessTree("SIGTERM");
-      killGraceTimer = setTimeout(() => {
-        killProcessTree("SIGKILL");
-      }, 3000);
+      if (process.platform === "win32") {
+        if (!child.pid) return;
+        windowsCleanup = terminateWindowsTree(child.pid).then(() => {
+          if (child.exitCode === null && child.signalCode === null) child.kill();
+        });
+        return;
+      }
+      signalGroup("SIGTERM");
+      killGraceTimer = setTimeout(() => signalGroup("SIGKILL"), KILL_GRACE_MS);
       killGraceTimer.unref();
     };
 
@@ -163,19 +200,15 @@ export async function runCodexCommand(
     });
 
     child.stderr.on("data", (chunk: Buffer) => {
-      if (stderrBuf.length < MAX_STDERR_CHARS) {
-        stderrBuf += chunk.toString("utf8");
-        if (stderrBuf.length > MAX_STDERR_CHARS) {
-          stderrBuf = stderrBuf.slice(0, MAX_STDERR_CHARS);
-        }
-      }
+      const part = chunk.subarray(0, MAX_STDERR_BYTES - stderrBytes);
+      stderrBytes += part.length;
+      if (part.length) stderrBuf += stderrDecoder.write(part);
     });
 
     child.on("error", (err: NodeJS.ErrnoException) => {
       if (settled) return;
       settled = true;
       cleanup();
-      readAndCleanupFile(options.outputLastMessageFile);
       if (err.code === "ENOENT") {
         reject(
           new CodexMcpError(
@@ -199,57 +232,54 @@ export async function runCodexCommand(
       if (settled) return;
       settled = true;
       cleanup();
+      // The leader can exit while descendants still hold pipes or ignore SIGTERM.
+      if (killGraceTimer) signalGroup("SIGKILL");
       parser.flush();
 
-      const fallbackReply = readAndCleanupFile(options.outputLastMessageFile);
       const parsed = parser.getResult();
       const durationMs = Date.now() - startedAt;
-
-      if (terminatedReason === "TIMEOUT") {
-        reject(
-          new CodexMcpError(
-            "TIMEOUT",
-            `Codex execution timed out after ${options.timeoutSec}s.`,
-            { sessionId: parsed.sessionId, durationMs },
-          ),
-        );
-        return;
-      }
-
-      if (terminatedReason === "CANCELLED") {
-        reject(
-          new CodexMcpError(
-            "CANCELLED",
-            "Codex execution was cancelled by the client.",
-            { sessionId: parsed.sessionId, durationMs },
-          ),
-        );
-        return;
-      }
-
       const exitCode = code ?? 1;
-      const reply = parsed.reply || fallbackReply || "";
+      const details = { exitCode, sessionId: parsed.sessionId, durationMs };
 
-      if (exitCode !== 0) {
-        const errorParts = [
-          parsed.errors.join("; ").trim(),
-          stderrBuf.trim(),
-        ].filter(Boolean);
-        const stderrSummary =
-          errorParts.join(" | ") ||
-          parsed.rawNonJsonLines.slice(-5).join("\n") ||
-          "No error output captured.";
-        options.logger.warn("Codex CLI exited non-zero", { exitCode, durationMs });
-        reject(
-          new CodexMcpError(
-            "CODEX_EXEC_FAILED",
-            `Codex CLI exited with code ${exitCode}: ${stderrSummary}`,
-            { exitCode, sessionId: parsed.sessionId, durationMs },
-          ),
-        );
+      if (terminatedReason) {
+        const message = terminatedReason === "TIMEOUT"
+          ? `Codex execution timed out after ${options.timeoutSec}s.`
+          : "Codex execution was cancelled by the client.";
+        reject(new CodexMcpError(terminatedReason, message, details));
         return;
       }
 
+      const executionError = (message: string): CodexMcpError => {
+        const summary = [parsed.errors.join("; "), utf8Prefix(stderrBuf, MAX_STDERR_BYTES).trim()]
+          .filter(Boolean).join(" | ") ||
+          parsed.rawNonJsonLines.slice(-5).join("\n") || "No error output captured.";
+        return new CodexMcpError(
+          "CODEX_EXEC_FAILED", utf8Prefix(`${message}: ${summary}`, MAX_DIAGNOSTIC_BYTES), details,
+        );
+      };
+
+      if (parsed.turnFailed) {
+        reject(executionError("Codex turn failed"));
+        return;
+      }
+      if (parsed.outputLimitExceeded) {
+        reject(new CodexMcpError("OUTPUT_LIMIT_EXCEEDED", parsed.outputLimitExceeded, details));
+        return;
+      }
+      let fileReply: string | null;
+      try {
+        fileReply = readReplyFile(options.outputLastMessageFile);
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      if (exitCode !== 0) {
+        options.logger.warn("Codex CLI exited non-zero", { exitCode, durationMs });
+        reject(executionError(`Codex CLI exited with code ${exitCode}`));
+        return;
+      }
+
+      const reply = fileReply || parsed.reply;
       if (!reply) {
         reject(
           new CodexMcpError(
@@ -271,18 +301,30 @@ export async function runCodexCommand(
     };
 
     child.on("exit", (code: number | null) => {
-      if (settled || !terminatedReason) return;
+      if (settled) return;
       exitDrainTimer = setTimeout(() => {
         child.stdout.destroy();
         child.stderr.destroy();
         finalize(code);
-      }, 500);
+      }, EXIT_DRAIN_MS);
       exitDrainTimer.unref();
     });
 
     child.on("close", (code: number | null) => {
       finalize(code);
     });
+  }).finally(async () => {
+    try {
+      await windowsCleanup;
+    } finally {
+      if (options.outputLastMessageFile) {
+        try {
+          fs.rmSync(options.outputLastMessageFile, { force: true });
+        } catch {
+          // Best-effort cleanup must not mask the execution result.
+        }
+      }
+    }
   });
 
   const tracked = runPromise.then(

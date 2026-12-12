@@ -5,7 +5,13 @@ export type CodexMcpErrorCode =
   | "UNSUPPORTED_BY_CODEX_VERSION"
   | "TIMEOUT"
   | "CANCELLED"
-  | "CODEX_EXEC_FAILED";
+  | "CODEX_EXEC_FAILED"
+  | "BUSY"
+  | "SESSION_BUSY"
+  | "WORKSPACE_BUSY"
+  | "POLICY_DENIED"
+  | "JOB_NOT_FOUND"
+  | "OUTPUT_LIMIT_EXCEEDED";
 
 export class CodexMcpError extends Error {
   public readonly code: CodexMcpErrorCode;
