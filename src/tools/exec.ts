@@ -65,7 +65,7 @@ export function registerExecTool(server: McpServer, deps: ToolRuntimeDeps): void
         readOnlyHint: false,
         destructiveHint: true,
         idempotentHint: false,
-        openWorldHint: false,
+        openWorldHint: true,
       },
     },
     async (args, extra) => {

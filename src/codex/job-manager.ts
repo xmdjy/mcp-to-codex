@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { MAX_COMPLETED_JOBS, MAX_RETAINED_RESULT_BYTES, type ServerConfig } from "../config.js";
-import type { SandboxMode } from "./command-builder.js";
+import type { BuiltCodexCommand, SandboxMode } from "./command-builder.js";
 import { CodexMcpError } from "./errors.js";
 import type { RunCodexOptions, RunCodexResult } from "./runner.js";
 
@@ -15,6 +15,7 @@ export interface JobResult {
   codexVersion: string | null;
   includeReasoning: boolean;
   degradedReviewMode?: boolean;
+  degradationReason?: BuiltCodexCommand["degradationReason"];
 }
 
 export interface JobSpec {

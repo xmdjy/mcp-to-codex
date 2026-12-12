@@ -91,6 +91,10 @@ export function formatSuccessResult(params: JobResult): CallToolResult {
   };
 
   const sections: string[] = [];
+  if (degradedReviewMode) {
+    meta.degradationReason = params.degradationReason;
+    sections.push(`> Note: Executed via read-only codex exec fallback (${params.degradationReason}).`);
+  }
   if (runResult.sessionId) {
     sections.push(`**sessionId**: \`${runResult.sessionId}\``);
   }
@@ -156,6 +160,7 @@ export async function runCommand(
   return {
     runResult, sandbox: cmd.sandbox, codexVersion: caps.version, includeReasoning,
     degradedReviewMode: cmd.degradedReviewMode,
+    degradationReason: cmd.degradationReason,
   };
 }
 

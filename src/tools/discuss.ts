@@ -16,6 +16,19 @@ import {
   type ToolRuntimeDeps,
 } from "./shared.js";
 
+function discussionDirectory(): string {
+  const root = path.join(os.homedir(), ".mcp-to-codex");
+  const directory = path.join(root, "discuss");
+  for (const entry of [root, directory]) {
+    fs.mkdirSync(entry, { recursive: true, mode: 0o700 });
+    if (!fs.lstatSync(entry).isDirectory()) {
+      throw new Error(`Expected a private directory, not a symbolic link: ${entry}`);
+    }
+  }
+  if (process.platform !== "win32") fs.chmodSync(directory, 0o700);
+  return directory;
+}
+
 export const discussInputSchema = {
   prompt: z.string().min(1).describe("Discussion topic, open-ended question, or follow-up message for GPT via Codex."),
   cwd: z
@@ -57,7 +70,7 @@ export function registerDiscussTool(server: McpServer, deps: ToolRuntimeDeps): v
         readOnlyHint: true,
         destructiveHint: false,
         idempotentHint: false,
-        openWorldHint: false,
+        openWorldHint: true,
       },
     },
     async (args, extra) => {
@@ -69,28 +82,23 @@ export function registerDiscussTool(server: McpServer, deps: ToolRuntimeDeps): v
           sessionId: args.sessionId,
           sandbox: "read-only",
           async run(context) {
-            const directory = cwd ?? fs.mkdtempSync(path.join(os.tmpdir(), "mcp-codex-discuss-"));
-            try {
-              if (!cwd) validateWorkingDirectory(directory, deps.config.allowedRoots);
-              return await runCommand(deps, context, directory, args, (caps, outputFile) =>
-                buildDiscussCommand(
-                  {
-                    prompt: args.prompt,
-                    sessionId: args.sessionId,
-                    forkFromSessionId: args.forkFromSessionId,
-                    perspective: args.perspective,
-                    model: args.model ?? deps.config.defaultModel,
-                    reasoningEffort: args.reasoningEffort ?? deps.config.defaultReasoningEffort,
-                    skipGitRepoCheck: !args.cwd,
-                  },
-                  caps,
-                  outputFile,
-                ),
-                args.forkFromSessionId !== undefined ? "fork" : args.sessionId !== undefined ? "resume" : undefined,
-              );
-            } finally {
-              if (!cwd) fs.rmSync(directory, { recursive: true, force: true });
-            }
+            const directory = cwd ?? discussionDirectory();
+            return await runCommand(deps, context, directory, args, (caps, outputFile) =>
+              buildDiscussCommand(
+                {
+                  prompt: args.prompt,
+                  sessionId: args.sessionId,
+                  forkFromSessionId: args.forkFromSessionId,
+                  perspective: args.perspective,
+                  model: args.model ?? deps.config.defaultModel,
+                  reasoningEffort: args.reasoningEffort ?? deps.config.defaultReasoningEffort,
+                  skipGitRepoCheck: !args.cwd,
+                },
+                caps,
+                outputFile,
+              ),
+              args.forkFromSessionId !== undefined ? "fork" : args.sessionId !== undefined ? "resume" : undefined,
+            );
           },
         });
       } catch (err) {

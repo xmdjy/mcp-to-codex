@@ -1,5 +1,5 @@
 import path from "node:path";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, onTestFinished } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import { Writable } from "node:stream";
@@ -49,8 +49,18 @@ async function setupClientAndServer(
   return { client, server };
 }
 
+function mockDiscussionHome() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "discussion-home-"));
+  const spy = vi.spyOn(os, "homedir").mockReturnValue(home);
+  onTestFinished(() => {
+    spy.mockRestore();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  return path.join(home, ".mcp-to-codex", "discuss");
+}
+
 describe("MCP Server integration", () => {
-  it("lists exactly 4 tools with expected readOnlyHint annotations", async () => {
+  it("lists exactly 4 tools with expected annotations", async () => {
     const { client } = await setupClientAndServer(async () => ({
       sessionId: "s-1",
       reply: "ok",
@@ -67,6 +77,9 @@ describe("MCP Server integration", () => {
     const exec = tools.find((t) => t.name === "codex_exec");
     const review = tools.find((t) => t.name === "codex_review");
 
+    for (const tool of [discuss, exec, review]) {
+      expect(tool?.annotations?.openWorldHint).toBe(true);
+    }
     expect(discuss?.annotations?.readOnlyHint).toBe(true);
     expect(review?.annotations?.readOnlyHint).toBe(true);
     expect(exec?.annotations?.readOnlyHint).toBe(false);
@@ -75,14 +88,15 @@ describe("MCP Server integration", () => {
     });
   });
 
-  it("runs codex_discuss without cwd using a temporary directory and cleans it up", async () => {
-    let observedCwd = "";
+  it("reuses the private discussion directory outside allowedRoots when cwd is omitted", async () => {
+    const directory = mockDiscussionHome();
+    const observed: string[] = [];
     let observedArgs: string[] = [];
     const { client } = await setupClientAndServer(async (opts) => {
-      observedCwd = opts.cwd;
+      observed.push(opts.cwd);
       observedArgs = opts.args;
-      expect(fs.existsSync(observedCwd)).toBe(true);
-      expect(opts.args).toContain("read-only");
+      expect(fs.existsSync(opts.cwd)).toBe(true);
+      expect(opts.args).toContain(observed.length === 1 ? "read-only" : 'sandbox_mode="read-only"');
       return {
         sessionId: "disc-1",
         reply: "Two architecture options...",
@@ -90,7 +104,7 @@ describe("MCP Server integration", () => {
         exitCode: 0,
         durationMs: 42,
       };
-    });
+    }, loadConfig({ CODEX_MCP_ALLOWED_ROOTS: process.cwd() }));
 
     const result = await client.callTool({
       name: "codex_discuss",
@@ -106,7 +120,14 @@ describe("MCP Server integration", () => {
     expect(result.isError).not.toBe(true);
     expect(observedArgs).toContain('model_reasoning_effort="xhigh"');
     expect(observedArgs).toContain("gpt-6.3-astra");
-    expect(fs.existsSync(observedCwd)).toBe(false);
+    expect(fs.readdirSync(directory)).toEqual([]);
+    if (process.platform !== "win32") expect(fs.statSync(directory).mode & 0o777).toBe(0o700);
+    const followUp = await client.callTool({
+      name: "codex_discuss", arguments: { prompt: "Continue", sessionId: "disc-1" },
+    });
+    expect(followUp.isError).not.toBe(true);
+    expect(observed).toEqual([directory, directory]);
+    expect(fs.existsSync(directory)).toBe(true);
     expect(result.structuredContent).toMatchObject({
       sessionId: "disc-1",
       reply: "Two architecture options...",
@@ -162,6 +183,24 @@ describe("MCP Server integration", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("shows the review fallback reason in Markdown and metadata across job reads", async () => {
+    const { client } = await setupClientAndServer(async () => ({ ...success, sessionId: "rev-2" }));
+    const result = await client.callTool({
+      name: "codex_review", arguments: { cwd: ".", prompt: "Focus on tests" },
+    });
+    expect(result.structuredContent).toMatchObject({
+      reply: "finished",
+      meta: { degradedReviewMode: true, degradationReason: "TARGET_WITH_CUSTOM_PROMPT" },
+    });
+    expect(result.content).toEqual([{
+      type: "text",
+      text: expect.stringMatching(/^> Note: Executed via read-only codex exec fallback \(TARGET_WITH_CUSTOM_PROMPT\)\.\n\n/),
+    }]);
+    expect(await client.callTool({
+      name: "codex_job", arguments: { jobId: result.structuredContent?.jobId },
+    })).toEqual(result);
   });
 
   it("returns INVALID_CWD when codex_discuss receives explicit empty cwd string", async () => {
@@ -227,8 +266,9 @@ describe("MCP Server integration", () => {
 
 const success = { sessionId: null, reply: "finished", reasoning: [], exitCode: 0, durationMs: 5 };
 
-it("keeps discussion cwd until background completion and supports repeated reads", async () => {
+it("keeps discussion cwd after background completion and supports repeated reads", async () => {
   const gate = Promise.withResolvers<RunCodexResult>();
+  mockDiscussionHome();
   const started = Promise.withResolvers<string>();
   const { client } = await setupClientAndServer(async ({ cwd }) => {
     started.resolve(cwd);
@@ -249,7 +289,7 @@ it("keeps discussion cwd until background completion and supports repeated reads
   gate.resolve(success);
   const done = await job({});
   expect(done.structuredContent).toMatchObject({ state: "completed", reply: "finished" });
-  expect(fs.existsSync(cwd)).toBe(false);
+  expect(fs.existsSync(cwd)).toBe(true);
   expect(await job({ action: "cancel" })).toEqual(done);
 }, 2000);
 

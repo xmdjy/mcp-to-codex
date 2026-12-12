@@ -49,7 +49,7 @@ export function registerReviewTool(server: McpServer, deps: ToolRuntimeDeps): vo
         readOnlyHint: true,
         destructiveHint: false,
         idempotentHint: true,
-        openWorldHint: false,
+        openWorldHint: true,
       },
     },
     async (args, extra) => {
