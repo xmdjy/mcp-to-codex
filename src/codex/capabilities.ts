@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -52,42 +53,132 @@ function compareSemverDesc(a: [number, number, number], b: [number, number, numb
   return b[2] - a[2];
 }
 
-/**
- * When configuredBin is "codex" or "auto", prefers the newest Codex App managed
- * daemon release under `$CODEX_HOME/packages/app-server-daemon/releases/<ver>/bin/codex`
- * so `mcp-to-codex` stays in sync with models configured by Codex Desktop App.
- * Explicit custom paths are returned unchanged.
- */
-export function resolveCodexBin(
-  configuredBin: string,
-  codexHome: string = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex"),
-): string {
-  const trimmed = configuredBin.trim();
-  if (trimmed !== "codex" && trimmed !== "auto") {
-    return trimmed;
+function isExecutableFile(filePath: string): boolean {
+  try {
+    if (!fs.statSync(filePath).isFile()) return false;
+    if (process.platform !== "win32") {
+      fs.accessSync(filePath, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
   }
+}
 
-  const releasesDir = path.join(codexHome, "packages", "app-server-daemon", "releases");
-  const binName = process.platform === "win32" ? "codex.exe" : "codex";
+function readCodexCliPathFromConfig(codexHome: string): string | null {
+  const configPath = path.join(codexHome, "config.toml");
+  let content: string;
+  try {
+    content = fs.readFileSync(configPath, "utf8");
+  } catch {
+    return null;
+  }
+  const match = content.match(/^\s*CODEX_CLI_PATH\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/m);
+  if (!match) return null;
+  let rawPath: string;
+  if (match[1] !== undefined) {
+    try {
+      rawPath = JSON.parse(`"${match[1]}"`) as string;
+    } catch {
+      rawPath = match[1];
+    }
+  } else {
+    rawPath = match[2];
+  }
+  const trimmed = rawPath.trim();
+  if (!trimmed) return null;
+  const resolved = path.resolve(trimmed);
+  return isExecutableFile(resolved) ? resolved : null;
+}
 
+function probeBinaryVersionSync(binPath: string): [number, number, number] | null {
+  try {
+    const res = spawnSync(binPath, ["--version"], {
+      encoding: "utf8",
+      timeout: 2000,
+      windowsHide: true,
+    });
+    if (res.status !== 0) return null;
+    const version = parseCodexVersion(`${res.stdout ?? ""}\n${res.stderr ?? ""}`);
+    return version ? parseSemverTuple(version) : null;
+  } catch {
+    return null;
+  }
+}
+
+interface BinaryCandidate {
+  ver: [number, number, number];
+  binPath: string;
+  priority: number;
+}
+
+function collectPackageReleaseCandidates(
+  codexHome: string,
+  packageName: string,
+  binName: string,
+  priority: number,
+): BinaryCandidate[] {
+  const releasesDir = path.join(codexHome, "packages", packageName, "releases");
+  const candidates: BinaryCandidate[] = [];
   try {
     const entries = fs.readdirSync(releasesDir, { withFileTypes: true });
-    const candidates: Array<{ ver: [number, number, number]; binPath: string }> = [];
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const ver = parseSemverTuple(entry.name);
       if (!ver) continue;
       const binPath = path.join(releasesDir, entry.name, "bin", binName);
       if (fs.existsSync(binPath)) {
-        candidates.push({ ver, binPath });
+        candidates.push({ ver, binPath: path.resolve(binPath), priority });
       }
     }
-    if (candidates.length > 0) {
-      candidates.sort((a, b) => compareSemverDesc(a.ver, b.ver));
-      return path.resolve(candidates[0].binPath);
-    }
   } catch {
-    // releasesDir does not exist or is unreadable; fall back to PATH "codex"
+    // releasesDir does not exist or is unreadable.
+  }
+  return candidates;
+}
+
+export interface ResolveCodexBinOptions {
+  readVersion?: (binPath: string) => [number, number, number] | null;
+}
+
+/**
+ * When configuredBin is "codex" or "auto", discovers Codex Desktop App's
+ * configured `CODEX_CLI_PATH` (from `$CODEX_HOME/config.toml`) alongside
+ * `$CODEX_HOME/packages/{app-server-daemon,standalone}/releases/<ver>/bin/codex`,
+ * preferring the highest semver release so `mcp-to-codex` stays in sync with
+ * models available in Codex Desktop App. Explicit custom paths are returned unchanged.
+ */
+export function resolveCodexBin(
+  configuredBin: string,
+  codexHome: string = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex"),
+  options?: ResolveCodexBinOptions,
+): string {
+  const trimmed = configuredBin.trim();
+  if (trimmed !== "codex" && trimmed !== "auto") {
+    return trimmed;
+  }
+
+  const binName = process.platform === "win32" ? "codex.exe" : "codex";
+  const candidates: BinaryCandidate[] = [
+    ...collectPackageReleaseCandidates(codexHome, "app-server-daemon", binName, 2),
+    ...collectPackageReleaseCandidates(codexHome, "standalone", binName, 1),
+  ];
+
+  const configCliPath = readCodexCliPathFromConfig(codexHome);
+  if (configCliPath) {
+    if (candidates.length === 0) {
+      return configCliPath;
+    }
+    const readVersion = options?.readVersion ?? probeBinaryVersionSync;
+    const configVer = readVersion(configCliPath);
+    if (configVer) {
+      candidates.push({ ver: configVer, binPath: configCliPath, priority: 3 });
+    }
+  }
+
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => compareSemverDesc(a.ver, b.ver) || b.priority - a.priority);
+    return candidates[0].binPath;
   }
 
   const extensions = process.platform === "win32"

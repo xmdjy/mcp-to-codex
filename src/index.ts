@@ -1,11 +1,16 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { loadConfig } from "./config.js";
+import { resolveCodexBin } from "./codex/capabilities.js";
 import { createLogger } from "./utils/logger.js";
 import { createMcpCodexServer } from "./server.js";
 
 async function main(): Promise<void> {
-  const config = loadConfig();
+  const baseConfig = loadConfig();
+  const config = {
+    ...baseConfig,
+    codexBin: resolveCodexBin(baseConfig.codexBin),
+  };
   const logger = createLogger(config.logLevel);
   const server = createMcpCodexServer({ config, logger });
   const transport = new StdioServerTransport();

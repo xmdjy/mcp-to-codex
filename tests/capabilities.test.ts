@@ -189,6 +189,49 @@ describe("resolveCodexBin", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("prefers newer CODEX_CLI_PATH from config.toml over older app-server-daemon and standalone releases", () => {
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-codex-desktop-"));
+    try {
+      const daemonBinDir = path.join(fakeHome, "packages", "app-server-daemon", "releases", "0.177.0-x86_64-unknown-linux-musl", "bin");
+      const standaloneBinDir = path.join(fakeHome, "packages", "standalone", "releases", "0.175.0-x86_64-unknown-linux-musl", "bin");
+      const desktopBin = path.join(fakeHome, "desktop-codex");
+      fs.mkdirSync(daemonBinDir, { recursive: true });
+      fs.mkdirSync(standaloneBinDir, { recursive: true });
+      fs.writeFileSync(path.join(daemonBinDir, "codex"), "", { mode: 0o755 });
+      fs.writeFileSync(path.join(standaloneBinDir, "codex"), "", { mode: 0o755 });
+      fs.writeFileSync(desktopBin, "", { mode: 0o755 });
+      fs.writeFileSync(
+        path.join(fakeHome, "config.toml"),
+        `[mcp_servers.node_repl.env]\nCODEX_CLI_PATH = ${JSON.stringify(desktopBin)}\n`,
+      );
+
+      expect(
+        resolveCodexBin("auto", fakeHome, { readVersion: () => [0, 177, 3] }),
+      ).toBe(desktopBin);
+      expect(
+        resolveCodexBin("auto", fakeHome, { readVersion: () => [0, 176, 9] }),
+      ).toBe(path.join(daemonBinDir, "codex"));
+    } finally {
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it("uses CODEX_CLI_PATH from config.toml directly when no managed package releases exist", () => {
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-codex-cfg-only-"));
+    try {
+      const desktopBin = path.join(fakeHome, "desktop-codex");
+      fs.writeFileSync(desktopBin, "", { mode: 0o755 });
+      fs.writeFileSync(
+        path.join(fakeHome, "config.toml"),
+        `CODEX_CLI_PATH = '${desktopBin}'\n`,
+      );
+
+      expect(resolveCodexBin("auto", fakeHome)).toBe(desktopBin);
+    } finally {
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
 });
 
 it("shares probes, retries failed help, and invalidates all commands on upgrade", async () => {
