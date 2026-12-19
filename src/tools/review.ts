@@ -31,7 +31,7 @@ export const reviewInputSchema = {
     .describe("Review changes introduced by this commit SHA (mutually exclusive with uncommitted and baseBranch)."),
   title: z.string().optional().describe("Optional title displayed in the review summary."),
   prompt: z.string().optional().describe("Custom review focus instructions."),
-  model: z.string().optional().describe("Optional Codex model override."),
+  model: z.string().optional().describe("Omit to inherit Codex defaults. Use codex_models for exact IDs."),
   reasoningEffort: reasoningEffortSchema,
   timeoutSec: timeoutSecSchema,
   waitSec: waitSecSchema,
@@ -59,7 +59,7 @@ export function registerReviewTool(server: McpServer, deps: ToolRuntimeDeps): vo
           tool: "codex_review",
           cwd,
           sandbox: "read-only",
-          run: context => runCommand(deps, context, cwd, args, (caps, outputFile) =>
+          run: context => runCommand(deps, context, cwd, args, (caps, outputFile, model) =>
             buildReviewCommand(
               {
                 uncommitted: args.uncommitted,
@@ -67,7 +67,7 @@ export function registerReviewTool(server: McpServer, deps: ToolRuntimeDeps): vo
                 commit: args.commit,
                 title: args.title,
                 prompt: args.prompt,
-                model: args.model ?? deps.config.defaultModel,
+                model,
                 reasoningEffort: args.reasoningEffort ?? deps.config.defaultReasoningEffort,
               },
               caps,

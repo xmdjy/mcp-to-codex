@@ -60,7 +60,7 @@ function mockDiscussionHome() {
 }
 
 describe("MCP Server integration", () => {
-  it("lists exactly 4 tools with expected annotations", async () => {
+  it("lists exactly 6 tools with expected annotations", async () => {
     const { client } = await setupClientAndServer(async () => ({
       sessionId: "s-1",
       reply: "ok",
@@ -71,7 +71,7 @@ describe("MCP Server integration", () => {
 
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    expect(names).toEqual(["codex_discuss", "codex_exec", "codex_job", "codex_review"]);
+    expect(names).toEqual(["codex_discuss", "codex_exec", "codex_job", "codex_models", "codex_review", "codex_status"]);
 
     const discuss = tools.find((t) => t.name === "codex_discuss");
     const exec = tools.find((t) => t.name === "codex_exec");
@@ -277,7 +277,7 @@ it("keeps discussion cwd after background completion and supports repeated reads
   const first = await client.callTool({ name: "codex_discuss", arguments: { prompt: "hi", waitSec: 0 } });
   const jobId = first.structuredContent?.jobId;
   expect(first).toMatchObject({ isError: false, structuredContent: {
-    state: "running", nextAction: "codex_job", suggestedArgs: { jobId, action: "wait", waitSec: 120 },
+    state: "running", nextAction: "codex_job", suggestedArgs: { jobId, action: "wait", waitSec: 30 },
   } });
   const cwd = await started.promise;
   expect(fs.existsSync(cwd)).toBe(true);

@@ -47,7 +47,7 @@ export const discussInputSchema = {
     .string()
     .optional()
     .describe('Optional lens/role for GPT, e.g. "devil\'s advocate", "architect", or "security reviewer".'),
-  model: z.string().optional().describe("Optional Codex model override."),
+  model: z.string().optional().describe("Omit to inherit Codex defaults. Use codex_models for exact IDs."),
   reasoningEffort: reasoningEffortSchema,
   includeReasoning: z
     .boolean()
@@ -83,14 +83,14 @@ export function registerDiscussTool(server: McpServer, deps: ToolRuntimeDeps): v
           sandbox: "read-only",
           async run(context) {
             const directory = cwd ?? discussionDirectory();
-            return await runCommand(deps, context, directory, args, (caps, outputFile) =>
+            return await runCommand(deps, context, directory, args, (caps, outputFile, model) =>
               buildDiscussCommand(
                 {
                   prompt: args.prompt,
                   sessionId: args.sessionId,
                   forkFromSessionId: args.forkFromSessionId,
                   perspective: args.perspective,
-                  model: args.model ?? deps.config.defaultModel,
+                  model,
                   reasoningEffort: args.reasoningEffort ?? deps.config.defaultReasoningEffort,
                   skipGitRepoCheck: !args.cwd,
                 },

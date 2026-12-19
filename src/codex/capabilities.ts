@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -20,6 +19,7 @@ export interface SubcommandCapabilities {
 }
 
 export interface CodexCapabilities extends SubcommandCapabilities {
+  sandboxFlag?: "-s" | "--sandbox" | null;
   version: string | null;
   hasWorktree: boolean;
   hasAddDir: boolean;
@@ -91,25 +91,11 @@ function readCodexCliPathFromConfig(codexHome: string): string | null {
   return isExecutableFile(resolved) ? resolved : null;
 }
 
-function probeBinaryVersionSync(binPath: string): [number, number, number] | null {
-  try {
-    const res = spawnSync(binPath, ["--version"], {
-      encoding: "utf8",
-      timeout: 2000,
-      windowsHide: true,
-    });
-    if (res.status !== 0) return null;
-    const version = parseCodexVersion(`${res.stdout ?? ""}\n${res.stderr ?? ""}`);
-    return version ? parseSemverTuple(version) : null;
-  } catch {
-    return null;
-  }
-}
-
 interface BinaryCandidate {
   ver: [number, number, number];
   binPath: string;
   priority: number;
+  preview: boolean;
 }
 
 function collectPackageReleaseCandidates(
@@ -127,8 +113,8 @@ function collectPackageReleaseCandidates(
       const ver = parseSemverTuple(entry.name);
       if (!ver) continue;
       const binPath = path.join(releasesDir, entry.name, "bin", binName);
-      if (fs.existsSync(binPath)) {
-        candidates.push({ ver, binPath: path.resolve(binPath), priority });
+      if (isExecutableFile(binPath)) {
+        candidates.push({ ver, binPath: path.resolve(binPath), priority, preview: isPreview(entry.name) });
       }
     }
   } catch {
@@ -137,26 +123,19 @@ function collectPackageReleaseCandidates(
   return candidates;
 }
 
-export interface ResolveCodexBinOptions {
-  readVersion?: (binPath: string) => [number, number, number] | null;
+function isPreview(version: string) {
+  return /-(alpha|beta|rc|preview|nightly|dev|canary)/i.test(version);
 }
 
-/**
- * When configuredBin is "codex" or "auto", discovers Codex Desktop App's
- * configured `CODEX_CLI_PATH` (from `$CODEX_HOME/config.toml`) alongside
- * `$CODEX_HOME/packages/{app-server-daemon,standalone}/releases/<ver>/bin/codex`,
- * preferring the highest semver release so `mcp-to-codex` stays in sync with
- * models available in Codex Desktop App. Explicit custom paths are returned unchanged.
- */
-export function resolveCodexBin(
+type Probe = (bin: string, command?: Subcommand) => Promise<CodexCapabilities>;
+
+export async function discoverCandidates(
   configuredBin: string,
   codexHome: string = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex"),
-  options?: ResolveCodexBinOptions,
-): string {
+  probe: Probe = bin => probeCodexCapabilities(bin),
+): Promise<string[]> {
   const trimmed = configuredBin.trim();
-  if (trimmed !== "codex" && trimmed !== "auto") {
-    return trimmed;
-  }
+  if (trimmed !== "codex" && trimmed !== "auto") return [trimmed];
 
   const binName = process.platform === "win32" ? "codex.exe" : "codex";
   const candidates: BinaryCandidate[] = [
@@ -166,36 +145,67 @@ export function resolveCodexBin(
 
   const configCliPath = readCodexCliPathFromConfig(codexHome);
   if (configCliPath) {
-    if (candidates.length === 0) {
-      return configCliPath;
-    }
-    const readVersion = options?.readVersion ?? probeBinaryVersionSync;
-    const configVer = readVersion(configCliPath);
-    if (configVer) {
-      candidates.push({ ver: configVer, binPath: configCliPath, priority: 3 });
+    try {
+      const version = (await probe(configCliPath)).version ?? "";
+      candidates.push({ ver: parseSemverTuple(version) ?? [0, 0, 0],
+        binPath: configCliPath, priority: 3, preview: isPreview(version) });
+    } catch {
+      // Broken desktop installs must not prevent discovering managed releases.
     }
   }
-
-  if (candidates.length > 0) {
-    candidates.sort((a, b) => compareSemverDesc(a.ver, b.ver) || b.priority - a.priority);
-    return candidates[0].binPath;
-  }
-
+  candidates.sort((a, b) => Number(a.preview) - Number(b.preview) ||
+    compareSemverDesc(a.ver, b.ver) || b.priority - a.priority);
+  const paths = new Set(candidates.map(c => c.binPath));
   const extensions = process.platform === "win32"
     ? (process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";")
     : [""];
   for (const dir of process.env.PATH?.split(path.delimiter) ?? []) {
+    if (!dir) continue;
     for (const extension of extensions) {
       const candidate = path.resolve(dir.replace(/^"|"$/g, ""), "codex" + extension);
       try {
         fs.accessSync(candidate, fs.constants.X_OK);
-        if (fs.statSync(candidate).isFile()) return candidate;
+        if (fs.statSync(candidate).isFile()) return [...paths.add(candidate)];
       } catch {
         // Continue searching PATH.
       }
     }
   }
-  return "codex";
+  return paths.size ? [...paths] : ["codex"];
+}
+
+// Only retry discovery. Once execution starts, even a failed write must never be replayed.
+export function createCliSelector(configured: string, probe: Probe, home?: string) {
+  const failures = new Map<string, number>();
+  const verified = new Map<string, string>();
+  return async (command?: Subcommand) => {
+    const paths = await discoverCandidates(configured, home, probe);
+    const key = command ?? "exec";
+    const prior = verified.get(key);
+    const deferred = (bin: string) => Number((failures.get(bin) ?? 0) > Date.now());
+    paths.sort((a, b) => deferred(a) - deferred(b));
+    // Try newly installed releases first, then the last verified candidate.
+    if (prior && paths.indexOf(prior) > 1 && !deferred(prior)) {
+      paths.splice(paths.indexOf(prior), 1);
+      paths.splice(1, 0, prior);
+    }
+    let failure: unknown;
+    for (const bin of paths) {
+      try {
+        const caps = await probe(bin, command);
+        if (caps.sandboxFlag === null && !caps.hasConfigOverride) {
+          throw new CodexMcpError("UNSUPPORTED_BY_CODEX_VERSION", "Cannot enforce sandbox with this CLI.");
+        }
+        verified.set(key, bin);
+        failures.delete(bin);
+        return { bin, caps };
+      } catch (err) {
+        failure ??= err;
+        failures.set(bin, Date.now() + 30_000);
+      }
+    }
+    throw failure;
+  };
 }
 
 export function parseCodexVersion(output: string): string | null {
@@ -247,6 +257,10 @@ function optionFlags(help: string): Set<string> {
 
 function commonFlags(flags: Set<string>): SubcommandCapabilities {
   return {
+    modelFlag: flags.has("-m") ? "-m" : flags.has("--model") ? "--model" : null,
+    configFlag: flags.has("-c") ? "-c" : "--config",
+    outputFlag: flags.has("-o") ? "-o" : "--output-last-message",
+    imageFlag: flags.has("-i") ? "-i" : "--image",
     jsonFlag: flags.has("--json") ? "--json" : flags.has("--experimental-json") ? "--experimental-json" : null,
     hasOutputLastMessage: flags.has("-o") || flags.has("--output-last-message"),
     hasSkipGitRepoCheck: flags.has("--skip-git-repo-check"),
@@ -262,6 +276,7 @@ export function parseExecHelpCapabilities(
   const flags = optionFlags(helpOutput);
   return {
     version,
+    sandboxFlag: flags.has("-s") ? "-s" : flags.has("--sandbox") ? "--sandbox" : null,
     ...commonFlags(flags),
     hasWorktree: flags.has("--worktree"),
     hasAddDir: flags.has("--add-dir"),
@@ -287,7 +302,7 @@ const defaultHelpRunner: HelpCommandRunner = (bin, args) =>
       if (settled) return;
       settled = true;
       try {
-        child.kill("SIGTERM");
+        child.kill("SIGKILL");
       } catch {
         // ignore
       }
@@ -325,7 +340,7 @@ export function probeCodexCapabilities(
   subcommand?: Subcommand,
 ): Promise<CodexCapabilities> {
   const stat = fs.statSync(codexBin, { throwIfNoEntry: false });
-  const fingerprint = stat ? String(stat.mtimeMs) + ":" + stat.size : "unknown";
+  const fingerprint = stat ? [stat.dev, stat.ino, stat.ctimeMs, stat.mtimeMs, stat.size].join(":") : "unknown";
   let entry = cache.get(codexBin);
   if (entry?.fingerprint !== fingerprint) {
     entry = { fingerprint, probes: new Map() };
@@ -358,13 +373,7 @@ async function runProbe(
       const { stdout, stderr } = await runner(codexBin, ["exec", command, "--help"]);
       const help = stdout + "\n" + stderr;
       const flags = optionFlags(help);
-      const options: SubcommandCapabilities = {
-        ...commonFlags(flags),
-        modelFlag: flags.has("-m") ? "-m" : flags.has("--model") ? "--model" : null,
-        configFlag: flags.has("-c") ? "-c" : "--config",
-        outputFlag: flags.has("-o") ? "-o" : "--output-last-message",
-        imageFlag: flags.has("-i") ? "-i" : "--image",
-      };
+      const options = commonFlags(flags);
       return { ...caps, subcommands: { [command]: options } };
     }
 

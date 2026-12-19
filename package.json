@@ -1,6 +1,6 @@
 {
   "name": "mcp-to-codex",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MCP server enabling Gemini (Antigravity & agy CLI) to collaborate with and delegate work to local OpenAI Codex CLI",
   "type": "module",
   "main": "dist/index.js",
@@ -20,7 +20,8 @@
     "dev": "tsc --watch",
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:stdio": "node --test tests/stdio.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.25.0",

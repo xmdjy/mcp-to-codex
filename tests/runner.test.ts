@@ -97,7 +97,7 @@ describe("runCodexCommand", () => {
           heartbeatMs: 5000,
           logger: silentLogger,
         }),
-      ).rejects.toMatchObject({ code: "CODEX_EXEC_FAILED" } satisfies Partial<CodexMcpError>);
+      ).rejects.toMatchObject({ code: "AUTH_REQUIRED" } satisfies Partial<CodexMcpError>);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -311,4 +311,13 @@ describe("execution limits and result precedence", () => {
       message: expect.stringMatching(new RegExp("界{" + Math.floor(MAX_STDERR_BYTES / 3) + "}$")),
     });
   });
+});
+
+it("counts idle time independently of progress heartbeats", async () => {
+  const { dir, script } = makeMockScript("setTimeout(() => {}, 5000)");
+  try {
+    await expect(runCodexCommand({ codexBin: process.execPath, args: [script], cwd: dir,
+      timeoutSec: 5, idleTimeoutSec: 0.3, heartbeatMs: 100, onProgress: () => {}, logger: silentLogger,
+    })).rejects.toMatchObject({ code: "IDLE_TIMEOUT" });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

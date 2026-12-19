@@ -112,7 +112,7 @@ export class CodexJsonlParser {
   private turnFailed = false;
   private outputLimitExceeded: string | null = null;
 
-  constructor(private readonly options: { includeReasoning?: boolean } = {}) {}
+  constructor(private readonly options: { includeReasoning?: boolean; plainText?: boolean } = {}) {}
 
   public push(chunk: Buffer | string): ParsedCodexEvent[] {
     return this.drainLines(typeof chunk === "string" ? chunk : this.decoder.write(chunk));
@@ -164,14 +164,14 @@ export class CodexJsonlParser {
       if (!line) continue;
 
       let obj = null;
-      if (line.startsWith("{")) {
+      if (!this.options.plainText && line.startsWith("{")) {
         try {
           obj = asRecord(JSON.parse(line));
         } catch {
           // Legacy plain-text output can also begin with a brace.
         }
       }
-      if (!obj) {
+      if (!obj || (!obj.type && !asRecord(obj.msg)?.type && !extractSessionId(obj))) {
         this.rawNonJsonLines.append(line);
         if (this.plain && !line.startsWith("WARNING:")) this.addReply(line, this.plain);
         continue;

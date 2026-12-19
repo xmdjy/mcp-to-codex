@@ -59,6 +59,12 @@ function assertSupported(
   }
 }
 
+function sandboxArgs(caps: CodexCapabilities, mode: SandboxMode): string[] {
+  if (caps.sandboxFlag !== null) return [caps.sandboxFlag ?? "-s", mode];
+  assertSupported(caps.hasConfigOverride, "sandbox configuration", caps);
+  return [caps.configFlag ?? "-c", 'sandbox_mode="' + mode + '"'];
+}
+
 function appendCommonFlags(
   args: string[],
   caps: SubcommandCapabilities,
@@ -70,7 +76,14 @@ function appendCommonFlags(
   },
 ): boolean {
   if (caps.jsonFlag) args.push(caps.jsonFlag);
-  if (opts.model && caps.modelFlag !== null) args.push(caps.modelFlag ?? "-m", opts.model);
+  if (opts.model) {
+    if (caps.modelFlag !== null) args.push(caps.modelFlag ?? "-m", opts.model);
+    else if (caps.hasConfigOverride) args.push(caps.configFlag ?? "-c", "model=" + JSON.stringify(opts.model));
+    else throw new CodexMcpError("UNSUPPORTED_BY_CODEX_VERSION", "CLI cannot apply model override.");
+  }
+  if (opts.reasoningEffort && !caps.hasConfigOverride) {
+    throw new CodexMcpError("UNSUPPORTED_BY_CODEX_VERSION", "CLI cannot apply reasoning effort.");
+  }
   if (opts.reasoningEffort && caps.hasConfigOverride) {
     args.push(caps.configFlag ?? "-c", `model_reasoning_effort="${opts.reasoningEffort}"`);
   }
@@ -167,7 +180,7 @@ export function buildDiscussCommand(
     };
   }
 
-  args.push("-s", sandbox);
+  args.push(...sandboxArgs(caps, sandbox));
   const usesOutputLastMessage = appendCommonFlags(args, caps, {
     model: input.model,
     reasoningEffort: input.reasoningEffort,
@@ -236,13 +249,13 @@ export function buildExecCommand(
     };
   }
 
-  args.push("-s", input.sandbox);
+  args.push(...sandboxArgs(caps, input.sandbox));
   if (input.worktree) args.push("--worktree");
   if (input.addDirs?.length) {
     for (const dir of input.addDirs) args.push("--add-dir", dir);
   }
   if (input.images?.length) {
-    for (const img of input.images) args.push("-i", img);
+    for (const img of input.images) args.push(caps.imageFlag ?? "-i", img);
   }
   const usesOutputLastMessage = appendCommonFlags(args, caps, {
     model: input.model,
@@ -331,7 +344,7 @@ export function buildReviewCommand(
     .filter(Boolean)
     .join("\n\n");
 
-  const args: string[] = ["exec", "-s", sandbox];
+  const args: string[] = ["exec", ...sandboxArgs(caps, sandbox)];
   const usesOutputLastMessage = appendCommonFlags(args, caps, {
     model: input.model,
     reasoningEffort: input.reasoningEffort,

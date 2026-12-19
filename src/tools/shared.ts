@@ -1,3 +1,4 @@
+import { readDefaults, selectModel } from "../codex/models.js";
 import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
@@ -15,6 +16,7 @@ export interface ToolRuntimeDeps {
   jobs: JobManager;
   config: ServerConfig;
   logger: Logger;
+  selectCli: (command?: Subcommand) => Promise<{ bin: string; caps: CodexCapabilities }>;
   probeCapabilities: (codexBin: string, command?: Subcommand) => Promise<CodexCapabilities>;
   runCommand: (opts: RunCodexOptions) => Promise<RunCodexResult>;
 }
@@ -75,6 +77,7 @@ export function formatSuccessResult(params: JobResult): CallToolResult {
 
   const meta: Record<string, unknown> = {
     sandbox,
+    ...params.execution,
     durationMs: runResult.durationMs,
     exitCode: runResult.exitCode,
     codexVersion,
@@ -136,42 +139,52 @@ export async function runCommand(
   deps: ToolRuntimeDeps,
   context: Parameters<JobSpec["run"]>[0],
   cwd: string,
-  args: { timeoutSec?: number; includeReasoning?: boolean },
-  build: (caps: CodexCapabilities, outputFile?: string) => BuiltCodexCommand,
+  args: { model?: string; reasoningEffort?: string; timeoutSec?: number; includeReasoning?: boolean },
+  build: (caps: CodexCapabilities, outputFile: string, model?: string) => BuiltCodexCommand,
   command?: Subcommand,
 ): Promise<JobResult> {
-  const caps = await deps.probeCapabilities(deps.config.codexBin, command);
+  const defaults = readDefaults();
+  const requested = args.model ?? deps.config.defaultModel;
+  const { bin, caps } = await deps.selectCli(command);
+  context.signal.throwIfAborted();
+  const model = await selectModel(requested, bin, defaults.provider);
   context.signal.throwIfAborted();
   const outputFile = makeTempOutputFile();
-  const cmd = build(caps, outputFile);
+  const cmd = build(caps, outputFile, model);
   const includeReasoning = args.includeReasoning ?? false;
+  deps.logger.info("Selected Codex CLI", { bin, version: caps.version, model });
   const runResult = await deps.runCommand({
+    plainText: !cmd.args.some(arg => arg === "--json" || arg === "--experimental-json"),
     ...context,
-    codexBin: deps.config.codexBin,
+    codexBin: bin,
     args: cmd.args,
     cwd,
     stdinPrompt: cmd.stdinPrompt,
     outputLastMessageFile: cmd.usesOutputLastMessage ? outputFile : undefined,
     timeoutSec: args.timeoutSec ?? deps.config.defaultTimeoutSec,
+    idleTimeoutSec: deps.config.idleTimeoutSec,
     heartbeatMs: deps.config.heartbeatMs,
     includeReasoning,
     logger: deps.logger,
   });
   return {
+    execution: { requestedModel: requested, modelOverride: model, configuredModel: model ?? defaults.model,
+      configuredReasoningEffort: args.reasoningEffort ?? deps.config.defaultReasoningEffort ?? defaults.reasoningEffort },
     runResult, sandbox: cmd.sandbox, codexVersion: caps.version, includeReasoning,
     degradedReviewMode: cmd.degradedReviewMode,
     degradationReason: cmd.degradationReason,
   };
 }
 
-export function formatJobResult(snapshot: JobSnapshot): CallToolResult {
+export function formatJobResult(snapshot: JobSnapshot, waitSec: number): CallToolResult {
   const { jobId, tool, state, summary } = snapshot;
-  const info = { jobId, tool, state, summary };
+  const info = { jobId, tool, state, summary, sessionId: snapshot.sessionId,
+    phase: snapshot.phase, startedAt: snapshot.startedAt, lastActivityAt: snapshot.lastActivityAt };
   if (snapshot.state === "running") {
     const structuredContent = {
       ...info,
       nextAction: "codex_job",
-      suggestedArgs: { jobId, action: "wait", waitSec: 120 },
+      suggestedArgs: { jobId, action: "wait", waitSec },
     };
     return { isError: false, structuredContent, content: [{ type: "text", text: JSON.stringify(structuredContent) }] };
   }
@@ -194,7 +207,7 @@ export async function submitJob(
     const snapshot = await jobs.wait(jobId, waitSec ?? config.defaultWaitSec, {
       signal: extra.signal, onProgress: buildProgressHandler(extra),
     });
-    return formatJobResult(snapshot);
+    return formatJobResult(snapshot, config.defaultWaitSec);
   } finally {
     extra.signal?.removeEventListener("abort", abort);
   }

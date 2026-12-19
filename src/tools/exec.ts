@@ -42,7 +42,7 @@ export const execInputSchema = {
     .array(z.string().min(1))
     .optional()
     .describe("Local image file paths to attach to the prompt (-i)."),
-  model: z.string().optional().describe("Optional Codex model override."),
+  model: z.string().optional().describe("Omit to inherit Codex defaults. Use codex_models for exact IDs."),
   reasoningEffort: reasoningEffortSchema,
   includeReasoning: z
     .boolean()
@@ -84,7 +84,8 @@ export function registerExecTool(server: McpServer, deps: ToolRuntimeDeps): void
           sessionId: args.sessionId,
           sandbox: args.sandbox,
           worktree: args.worktree,
-          run: context => runCommand(deps, context, cwd, args, (caps, outputFile) =>
+          addDirs,
+          run: context => runCommand(deps, context, cwd, args, (caps, outputFile, model) =>
             buildExecCommand(
               {
                 prompt: args.prompt,
@@ -93,7 +94,7 @@ export function registerExecTool(server: McpServer, deps: ToolRuntimeDeps): void
                 worktree: args.worktree,
                 addDirs,
                 images,
-                model: args.model ?? deps.config.defaultModel,
+                model,
                 reasoningEffort: args.reasoningEffort ?? deps.config.defaultReasoningEffort,
               },
               caps,
