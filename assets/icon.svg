@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">mcp-to-codex</title>
+  <defs>
+    <linearGradient id="blue" x1="0" y1="0" x2=".8" y2="1">
+      <stop stop-color="#366BFF"/>
+      <stop offset="1" stop-color="#2736C9"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="31" fill="url(#blue)"/>
+  <path fill="#9BFFEA" d="M38 39C41 54 47 60 62 63Q65 64 62 65C47 68 41 74 38 89Q37 92 36 89C33 74 27 68 12 65Q9 64 12 63C27 60 33 54 36 39Q37 36 38 39Z"/>
+  <path fill="none" stroke="#FFF" stroke-linecap="round" stroke-linejoin="round" stroke-width="13"
+        d="M55 32 87 64 55 96M83 96H106"/>
+</svg>

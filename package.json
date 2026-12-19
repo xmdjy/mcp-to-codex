@@ -9,7 +9,9 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "assets/icon.svg",
+    "docs/guide.md"
   ],
   "engines": {
     "node": ">=22.13.0"
