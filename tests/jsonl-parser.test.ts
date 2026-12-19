@@ -163,3 +163,12 @@ describe("CodexJsonlParser", () => {
     expect(res.errors).toEqual(["Quota exceeded"]);
   });
 });
+
+it("keeps JSON replies in legacy text mode, even when they resemble events", () => {
+  for (const text of ['{"answer":42}', '{"type":"turn.failed"}']) {
+    const parser = new CodexJsonlParser({ plainText: true });
+    parser.push(text);
+    parser.flush();
+    expect(parser.getResult()).toMatchObject({ reply: text, turnFailed: false });
+  }
+});

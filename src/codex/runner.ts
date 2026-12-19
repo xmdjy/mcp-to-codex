@@ -14,12 +14,15 @@ export interface RunCodexOptions {
   args: string[];
   cwd: string;
   stdinPrompt?: string;
+  plainText?: boolean;
   includeReasoning?: boolean;
   outputLastMessageFile?: string;
   timeoutSec: number;
+  idleTimeoutSec?: number;
   heartbeatMs: number;
   signal?: AbortSignal;
-  onProgress?: (info: { progress: number; message: string }) => void;
+  onSpawn?: (pid: number) => void;
+  onProgress?: (info: { progress: number; message: string; phase?: string; sessionId?: string }) => void;
   logger: Logger;
 }
 
@@ -92,7 +95,7 @@ export async function runCodexCommand(
   options: RunCodexOptions,
 ): Promise<RunCodexResult> {
   const startedAt = Date.now();
-  const parser = new CodexJsonlParser({ includeReasoning: options.includeReasoning });
+  const parser = new CodexJsonlParser({ plainText: options.plainText, includeReasoning: options.includeReasoning });
   const stderrDecoder = new StringDecoder("utf8");
   let stderrBytes = 0;
   let stderrBuf = "";
@@ -100,14 +103,14 @@ export async function runCodexCommand(
   let lastProgressAt = startedAt;
   let settled = false;
   let windowsCleanup: Promise<void> | undefined;
-  let terminatedReason: "TIMEOUT" | "CANCELLED" | null = null;
+  let terminatedReason: "TIMEOUT" | "IDLE_TIMEOUT" | "CANCELLED" | null = null;
 
-  const emitProgress = (message: string): void => {
+  const emitProgress = (message: string, phase?: string): void => {
     if (!options.onProgress) return;
     progressCounter += 1;
     lastProgressAt = Date.now();
     try {
-      options.onProgress({ progress: progressCounter, message });
+      options.onProgress({ progress: progressCounter, message, phase, sessionId: parser.getSessionId() ?? undefined });
     } catch {
       // Never fail subprocess execution because of progress callback
     }
@@ -132,6 +135,8 @@ export async function runCodexCommand(
       windowsHide: true,
     });
 
+    if (child.pid) options.onSpawn?.(child.pid);
+
     let killGraceTimer: NodeJS.Timeout | undefined;
     const signalGroup = (signal: "SIGTERM" | "SIGKILL"): void => {
       if (!child.pid) return;
@@ -142,7 +147,7 @@ export async function runCodexCommand(
       }
     };
 
-    const stopChild = (reason: "TIMEOUT" | "CANCELLED"): void => {
+    const stopChild = (reason: "TIMEOUT" | "IDLE_TIMEOUT" | "CANCELLED"): void => {
       if (terminatedReason || settled) return;
       terminatedReason = reason;
       if (process.platform === "win32") {
@@ -162,6 +167,11 @@ export async function runCodexCommand(
     }, options.timeoutSec * 1000);
     timeoutTimer.unref();
 
+    let idleTimer: NodeJS.Timeout | undefined;
+    if (options.idleTimeoutSec) {
+      idleTimer = setTimeout(() => stopChild("IDLE_TIMEOUT"), options.idleTimeoutSec * 1000).unref();
+    }
+
     const heartbeatTimer = setInterval(() => {
       if (Date.now() - lastProgressAt >= options.heartbeatMs) {
         const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
@@ -176,6 +186,7 @@ export async function runCodexCommand(
     let exitDrainTimer: NodeJS.Timeout | undefined;
     const cleanup = (): void => {
       clearTimeout(timeoutTimer);
+      clearTimeout(idleTimer);
       clearInterval(heartbeatTimer);
       if (killGraceTimer) clearTimeout(killGraceTimer);
       if (exitDrainTimer) clearTimeout(exitDrainTimer);
@@ -193,9 +204,10 @@ export async function runCodexCommand(
     }
 
     child.stdout.on("data", (chunk: Buffer) => {
+      idleTimer?.refresh();
       const events = parser.push(chunk);
       for (const evt of events) {
-        if (evt.progressMessage) emitProgress(evt.progressMessage);
+        if (evt.progressMessage) emitProgress(evt.progressMessage, evt.type);
       }
     });
 
@@ -242,7 +254,9 @@ export async function runCodexCommand(
       const details = { exitCode, sessionId: parsed.sessionId, durationMs };
 
       if (terminatedReason) {
-        const message = terminatedReason === "TIMEOUT"
+        const message = terminatedReason === "IDLE_TIMEOUT"
+          ? `No Codex stdout activity for ${options.idleTimeoutSec}s.`
+          : terminatedReason === "TIMEOUT"
           ? `Codex execution timed out after ${options.timeoutSec}s.`
           : "Codex execution was cancelled by the client.";
         reject(new CodexMcpError(terminatedReason, message, details));
@@ -253,8 +267,13 @@ export async function runCodexCommand(
         const summary = [parsed.errors.join("; "), utf8Prefix(stderrBuf, MAX_STDERR_BYTES).trim()]
           .filter(Boolean).join(" | ") ||
           parsed.rawNonJsonLines.slice(-5).join("\n") || "No error output captured.";
+        const code = /model.{0,100}(not supported|not found|does not exist|unavailable)|model_not_found/i.test(summary) ? "MODEL_UNAVAILABLE"
+          : /not logged in|unauthorized|invalid_api_key|refresh token expired|401 Unauthorized/i.test(summary) ? "AUTH_REQUIRED"
+          : /rate limit|too many requests|usage limit|429 Too/i.test(summary) ? "RATE_LIMITED"
+          : /ECONNRESET|ENOTFOUND|connection refused|error sending request|network error|stream disconnected/i.test(summary) ? "NETWORK_ERROR"
+          : "CODEX_EXEC_FAILED";
         return new CodexMcpError(
-          "CODEX_EXEC_FAILED", utf8Prefix(`${message}: ${summary}`, MAX_DIAGNOSTIC_BYTES), details,
+          code, utf8Prefix(`${message}: ${summary}`, MAX_DIAGNOSTIC_BYTES), details,
         );
       };
 

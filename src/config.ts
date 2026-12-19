@@ -10,6 +10,7 @@ export interface ServerConfig {
   defaultModel?: string;
   defaultReasoningEffort?: ReasoningEffort;
   defaultTimeoutSec: number;
+  idleTimeoutSec?: number;
   allowDangerFullAccess: boolean;
   maxConcurrentJobs: number;
   defaultWaitSec: number;
@@ -70,10 +71,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     defaultModel: env.CODEX_MCP_DEFAULT_MODEL?.trim() || undefined,
     defaultReasoningEffort:
       effortRaw && REASONING_EFFORT_PATTERN.test(effortRaw) ? effortRaw : undefined,
-    defaultTimeoutSec: integer("CODEX_MCP_TIMEOUT_SEC", 900, 10, 1800),
+    idleTimeoutSec: integer("CODEX_MCP_IDLE_TIMEOUT_SEC", 0, 0, 1800) || undefined,
+    defaultTimeoutSec: integer("CODEX_MCP_TIMEOUT_SEC", 1800, 10, 1800),
     allowDangerFullAccess: danger === "true",
     maxConcurrentJobs: integer("CODEX_MCP_MAX_CONCURRENT_JOBS", 4, 1, 32),
-    defaultWaitSec: integer("CODEX_MCP_DEFAULT_WAIT_SEC", 120, 0, 120),
+    defaultWaitSec: integer("CODEX_MCP_DEFAULT_WAIT_SEC", 30, 0, 120),
     jobTtlMs: integer("CODEX_MCP_JOB_TTL_MS", 1800000, 60000, 86400000),
     heartbeatMs: integer("CODEX_MCP_HEARTBEAT_MS", 15000, 1, Number.MAX_SAFE_INTEGER),
     logLevel: logRaw && VALID_LOG_LEVELS.has(logRaw) ? logRaw : "info",

@@ -28,12 +28,12 @@ export function registerJobTool(server: McpServer, deps: ToolRuntimeDeps): void 
       if (action !== "wait" && waitSec !== undefined) {
         throw new CodexMcpError("INVALID_ARGS", "waitSec is only valid with action=wait.");
       }
-      if (action === "status") return formatJobResult(deps.jobs.status(jobId));
-      if (action === "cancel") return formatJobResult(await deps.jobs.cancel(jobId));
+      if (action === "status") return formatJobResult(deps.jobs.status(jobId), deps.config.defaultWaitSec);
+      if (action === "cancel") return formatJobResult(await deps.jobs.cancel(jobId), deps.config.defaultWaitSec);
       return formatJobResult(await deps.jobs.wait(jobId, waitSec ?? deps.config.defaultWaitSec, {
         signal: extra.signal,
         onProgress: buildProgressHandler(extra as ProgressContext),
-      }));
+      }), deps.config.defaultWaitSec);
     } catch (err) {
       return formatErrorResult(err);
     }
